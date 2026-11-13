@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<views>
+  <view name="BSA-QC" rowsource="pwiz.Skyline.Model.Databinding.Entities.Precursor" sublist="Results!*" uimode="proteomic">
+    <column name="Peptide.Sequence" />
+    <column name="Charge" />
+    <column name="Results!*.Value.TotalArea" />
+    <column name="Results!*.Value.MinStartTime" />
+    <column name="Results!*.Value.MaxEndTime" />
+    <column name="Results!*.Value.MaxFwhm" />
+    <column name="Results!*.Value.BestRetentionTime" />
+    <column name="Results!*.Value.MaxHeight" />
+  </view>
+</views>

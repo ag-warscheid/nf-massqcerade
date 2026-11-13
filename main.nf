@@ -9,6 +9,17 @@ params.allowed_qc_types = ['bsa', 'hela']
 
 include { sqlQuery } from 'plugin/nf-sqldb'
 
+params.run_bsa = true
+params.bsa_template_dir = "${projectDir}/assets/bsa"
+params.bsa_document = 'bsa-qc.sky'
+params.bsa_report_template = 'bsa-qc.skyr'
+params.bsa_report_name = 'BSA-QC'
+params.skyline_container = 'proteowizard/pwiz-skyline-i-agree-to-the-vendor-licenses:latest'
+params.bsa_summary_container = 'python:3.12-bookworm'
+params.outdir = "${launchDir}/results"
+
+include { BSA_QC } from './modules/bsa_qc'
+
 workflow {
     // Fail without logging credentials if the environment file was not loaded.
     ['PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD',
@@ -48,12 +59,45 @@ workflow {
     // Execute exactly once in the workflow, outside per-file channel operators.
     // This is not a cached task: even -resume reads a fresh database snapshot.
     processed_names = sqlQuery(
-        db: "${table}",
+        db: 'qc',
         query: "SELECT DISTINCT \"${column}\" AS rawfile FROM \"${schema}\".\"${table}\" WHERE \"${column}\" IS NOT NULL"
     ).collect { row -> row.rawfile }.toSet()
 
     unprocessed_files = raw_files
         .filter { metadata -> !processed_names.contains(metadata.path.baseName) }
+
+    def run_bsa = params.run_bsa.toString().toLowerCase()
+    if (!(run_bsa in ['true', 'false'])) {
+        error 'run_bsa must be true or false.'
+    }
+    if (run_bsa == 'true') {
+        bsa_inputs = unprocessed_files
+            .filter { metadata -> metadata.qc_type == 'bsa' }
+            .toList()
+            .flatMap { records ->
+                def duplicates = records.groupBy { it.path.baseName }
+                    .findAll { name, files -> files.size() > 1 }.keySet()
+                if (duplicates) {
+                    error "Duplicate BSA raw names would overwrite results: ${duplicates.join(', ')}. Narrow raw_glob or run separately with different outdir values."
+                }
+                records
+            }
+            .map { metadata ->
+                def template_dir = file(params.bsa_template_dir, checkIfExists: true)
+                [params.bsa_document, params.bsa_report_template].each { name ->
+                    if (name.toString().contains('/') || name.toString().contains('\\')) {
+                        error 'bsa_document and bsa_report_template must be filenames inside bsa_template_dir.'
+                    }
+                    def resource = template_dir.resolve(name)
+                    if (!java.nio.file.Files.isRegularFile(resource) ||
+                        resource.text.contains('DUMMY_BSA_RESOURCE')) {
+                        error "Replace the placeholder with a real Skyline resource: ${resource}"
+                    }
+                }
+                tuple(metadata + [run_id: metadata.path.baseName], metadata.path, template_dir)
+            }
+        BSA_QC(bsa_inputs)
+    }
 
     unprocessed_files
         .toList()

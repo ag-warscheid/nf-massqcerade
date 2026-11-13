@@ -2,7 +2,8 @@
 
 A Nextflow DSL2 pipeline for mass-spec QC run discovery and PostgreSQL filtering.
 It lists unprocessed, allowed raw-file basenames and their immediate parent folders
-(QC processing types). Mass-spec analysis is not yet implemented.
+(QC processing types). Unprocessed `bsa` files are analyzed with Skyline once
+real Skyline resources are supplied; `hela` analysis is not yet implemented.
 
 ## Run
 
@@ -12,7 +13,8 @@ Install Nextflow and its supported Java runtime, then run from this directory:
 nextflow run main.nf
 ```
 
-The default search pattern is `/mnt/rawdata/**/QC/{,**/}*.raw`. It finds lowercase
+The current `main.nf` retains your testing pattern for `QEplus044148.raw`.
+For all runs, set `--raw_glob '/mnt/rawdata/**/QC/{,**/}*.raw'`. This finds lowercase
 `.raw` files directly inside, or recursively below, directories named exactly
 `QC`, with at least one directory level between `/mnt/rawdata` and `QC`.
 
@@ -58,8 +60,8 @@ nextflow run main.nf -params-file params.json
 - If nothing passes the filters, prints
   `No unprocessed .raw files with an allowed QC processing type found.` and exits
   successfully. The database query still runs once.
-- Discovery and database filtering occur once per invocation. There are no
-  containers or polling loops.
+- Discovery and database filtering occur once per invocation. BSA analysis uses
+  per-file container tasks; there are no polling loops or database writes.
 
 ## PostgreSQL filtering
 
@@ -113,9 +115,9 @@ which may include the password.
 
 ## Per-file scratch execution
 
-The current workflow lists unprocessed files; no per-file analysis task is
-currently defined. `unprocessed_files` emits individual metadata records for
-future per-file processing. The database query runs in the Nextflow JVM, not as
+`BSA_QC` routes only unprocessed `bsa` files to `SKYLINE_BSA`, then to
+`SUMMARIZE_BSA`, with one raw file per task. `hela` files are listed but do not
+enter this workflow. The database query runs once in the Nextflow JVM, not as
 a task, and does not require scratch space.
 
 `nextflow.config` applies these defaults to every process, including future ones:
@@ -132,4 +134,68 @@ directory. The service user needs read/traversal access to `/mnt/rawdata` and
 write/traversal access to `/scratch` and the project working directory. Provision
 `/scratch` permissions before running; the pipeline does not change them.
 A `Type=oneshot` service, optionally triggered by a systemd timer, fits the current
-run-once-and-exit behavior.
+run-once-and-exit behavior. Docker must also be installed and accessible to the
+service user. Docker execution is enabled in `nextflow.config`; the Wine container
+runs with its default user and output ownership is corrected by Nextflow.
+
+## BSA Skyline analysis
+
+The pipeline now uses your `assets/bsa/bsa-qc.sky` document and `bsa-qc.skyr`
+report, named `BSA-QC`. The original `bsa.sky` and `bsa.skyr` dummy files are
+retained but no longer selected by default. Override `--bsa_document` and
+`--bsa_report_template` to select other filenames in the resource directory. See `assets/bsa/README.md` for the report contract and template
+requirements. The workflow fails with a clear message if an unprocessed BSA file
+is found while a resource is still a placeholder. The entire resource directory
+is staged per task, including companion libraries. Use a clean document without
+previously imported runs to prevent contaminating the report.
+
+After loading the database environment:
+
+```bash
+nextflow run main.nf \
+  --raw_glob '/mnt/rawdata/**/QC/{,**/}*.raw' \
+  --bsa_template_dir '/path/to/bsa-resources' \
+  --bsa_report_name 'BSA-QC' \
+  --outdir '/path/to/results'
+```
+
+For discovery/database filtering only, use `--run_bsa false`.
+
+The Skyline image defaults to
+`proteowizard/pwiz-skyline-i-agree-to-the-vendor-licenses:latest`; override
+`--skyline_container` with a tested tag or digest for reproducible production
+runs. By using this image you agree to the vendor licenses described by its
+publisher. It runs `wine SkylineCmd` and imports the native raw file directly.
+The summarizer uses `python:3.12-bookworm`, which includes `ps` for Nextflow task
+metrics (override `--bsa_summary_container`).
+
+Each file is published under `results/bsa/<raw-name-without-extension>/`, e.g.
+`results/bsa/QEplus044148/`. Duplicate unprocessed BSA names within one run fail
+before task submission to prevent overwrites; narrow the search or use separate
+output directories for such files. Outputs are:
+
+- `skyline/bsa.sky`, its generated cache/companion files, and `skyline/skyline.log`.
+- `skyline/peptides.tsv`: the original precursor-level report.
+- `skyline/chromatograms.tsv`: precursor and product traces defined by the template.
+- `bsa_peptide_metrics.tsv`: per-peptide metrics, combining detected charge states.
+- `bsa_metrics.json`: filename, QC type, detection counts and a `peptides` array
+  containing a separate metrics object for each target peptide. It includes no
+  across-peptide averages/medians, source path or peak-shape definition text.
+
+Intensity is integrated area: charge-state areas are summed per peptide.
+Retention time, peak height, FWHM and boundary-asymmetry values are median-aggregated
+only within a peptide if it has multiple detected charge states. No metrics are
+aggregated across different peptides. Your current template has one charge state
+per peptide, so each peptide's measurements are preserved directly.
+RT and FWHM are in minutes. Peak shape is a
+**boundary-asymmetry proxy**, not a tailing factor; see the resource README.
+A precursor is considered detected if RT is present and area is positive; this
+is not a validated identification/quality threshold. Missing metrics stay null
+(JSON) or blank (TSV), and a run with no detected peptides is flagged rather than
+assigned zero-valued measurements. Duplicate precursor rows or missing report
+columns fail the summary to catch incompatible report definitions.
+
+No successful-run records are written to PostgreSQL yet. Without a later DB
+update stage, a subsequent invocation can select the same raw file again.
+
+Run summary tests with `python3 -m unittest discover -s tests`.
