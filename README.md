@@ -1,9 +1,8 @@
 # nf-massQCerade
 
-A Nextflow DSL2 pipeline for mass-spec QC run discovery and per-file preparation.
-It lists allowed raw-file basenames and their immediate parent folders (QC
-processing types), then stages each accepted file in scratch for a preparation
-task. Database filtering and mass-spec analysis are not yet implemented.
+A Nextflow DSL2 pipeline for mass-spec QC run discovery and PostgreSQL filtering.
+It lists unprocessed, allowed raw-file basenames and their immediate parent folders
+(QC processing types). Mass-spec analysis is not yet implemented.
 
 ## Run
 
@@ -54,20 +53,70 @@ nextflow run main.nf -params-file params.json
   with the default allowlist.
 - Retains `basename`, `qc_type`, and the full `path` as metadata for future database
   filtering and processing.
-- Files in different directories with the same basename remain separate entries
-  and are processed in separate task directories.
-- If nothing passes the filter, prints
-  `No .raw files with an allowed QC processing type found.` and exits successfully
-  without submitting tasks.
-- Discovery and filtering occur once per invocation, outside the per-file tasks.
-  There are no containers, database queries, or polling loops.
+- Files in different directories with the same basename remain separate entries.
+  A database match excludes all files with that extensionless name.
+- If nothing passes the filters, prints
+  `No unprocessed .raw files with an allowed QC processing type found.` and exits
+  successfully. The database query still runs once.
+- Discovery and database filtering occur once per invocation. There are no
+  containers or polling loops.
+
+## PostgreSQL filtering
+
+Uses `nf-sqldb@0.8.0`, requiring Nextflow 26.04.0 or newer. Nextflow downloads
+this plugin on first use; `psql` is not required. The Nextflow host needs network
+access to PostgreSQL on `bc2-scandium.biozentrum.uni-wuerzburg.de:5432`.
+
+`sqlQuery` reads distinct, non-null values of `rawfile` from table `mslab.qc`
+in database `warscheidlab`, using user `nextflow-qc`. It is called exactly once
+in the workflow, not inside a per-file operator or process. Comparison is exact
+and case-sensitive against the local filename with its final `.raw` extension
+removed. The returned names are held in an in-memory set. This is not a cached
+task, so `-resume` reads a fresh snapshot. A connection or query failure fails
+the workflow rather than treating all local files as unprocessed. This stage
+does not insert or update database rows.
+
+All database settings come from environment variables: `PGHOST`, `PGPORT`,
+`PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSCHEMA`, `PGTABLE`, and `PGRAWFILE_COLUMN`.
+All are required; missing values fail the workflow before querying. Schema,
+table and column names must be simple SQL identifiers and are quoted exactly.
+
+Create a private configuration file from the supplied example:
+
+```bash
+cp db.conf.example db.conf
+chmod 600 db.conf
+# Edit db.conf to supply the password and any other settings.
+set -a
+source ./db.conf
+set +a
+nextflow run main.nf
+```
+
+Nextflow does not automatically load this file; `set -a` exports its assignments
+into the environment. For a system-level systemd service, place the file at
+`/etc/nf-massQCerade/db.conf`, restrict it to root with mode `0600`, and add:
+
+```ini
+[Service]
+EnvironmentFile=/etc/nf-massQCerade/db.conf
+```
+
+Use plain `NAME='value'` assignments, not `export`, for compatibility with both
+bash and systemd. The example uses single quotes; values containing quotes or
+newlines require careful escaping appropriate to the loader.
+
+The local `db.conf` is ignored by Git. No password is hardcoded in the pipeline
+or supplied as a CLI parameter. This configuration does not read `.pgpass`.
+Protect the credential file and avoid sharing resolved Nextflow config dumps,
+which may include the password.
 
 ## Per-file scratch execution
 
-`PREPARE_QC_FILE` receives one metadata/raw-file tuple per task. For now it only
-writes `qc_file.tsv` containing the basename and QC type; extend this task with
-actual analysis later. Its `prepared` output contains the metadata and the TSV
-path for downstream steps.
+The current workflow lists unprocessed files; no per-file analysis task is
+currently defined. `unprocessed_files` emits individual metadata records for
+future per-file processing. The database query runs in the Nextflow JVM, not as
+a task, and does not require scratch space.
 
 `nextflow.config` applies these defaults to every process, including future ones:
 

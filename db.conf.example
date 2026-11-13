@@ -1,0 +1,11 @@
+# Copy to a private db.conf (chmod 600) and replace the password.
+# Load using: set -a; source ./db.conf; set +a
+# Or use systemd: EnvironmentFile=/etc/nf-massQCerade/db.conf
+PGHOST='YOURHOST'
+PGPORT='5432'
+PGDATABASE='YOURDB'
+PGUSER='YOURUSER'
+PGPASSWORD='REPLACE_WITH_YOUR_PASSWORD'
+PGSCHEMA='YOURSCHEMA'
+PGTABLE='YOURTABLE'
+PGRAWFILE_COLUMN='rawfile'
