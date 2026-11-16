@@ -1,90 +1,62 @@
 # nf-massQCerade
 
-A Nextflow DSL2 pipeline for mass-spec QC run discovery and PostgreSQL filtering.
-It lists unprocessed, allowed raw-file basenames and their immediate parent folders
-(QC processing types). Unprocessed `bsa` files are analyzed with Skyline once
-real Skyline resources are supplied; `hela` analysis is not yet implemented.
+A Nextflow DSL2 pipeline for mass-spec QC run discovery, PostgreSQL filtering,
+BSA Skyline analysis and QC result write-back.
 
-## Run
+On each invocation it:
 
-Install Nextflow and its supported Java runtime, then run from this directory:
+1. Finds lowercase `.raw` files under `QC` directories.
+2. Keeps files whose immediate parent directory is an allowed QC type
+   (`bsa` and `hela` by default).
+3. Removes files whose extensionless name is already present in the configured
+   PostgreSQL table.
+4. Prints the remaining basenames and QC types.
+5. For every unprocessed `bsa` file, runs Skyline, summarizes the BSA report and
+   writes the results back to PostgreSQL.
 
-```bash
-nextflow run main.nf
-```
+`hela` files are listed but are not analyzed yet.
 
-The current `main.nf` retains your testing pattern for `QEplus044148.raw`.
-For all runs, set `--raw_glob '/mnt/rawdata/**/QC/{,**/}*.raw'`. This finds lowercase
-`.raw` files directly inside, or recursively below, directories named exactly
-`QC`, with at least one directory level between `/mnt/rawdata` and `QC`.
+## Requirements
 
-Override the search location if needed (quote the pattern so the shell does not
-expand it):
+- Nextflow 26.04.0 or newer with a supported Java runtime. The pipeline uses
+  `nf-sqldb@0.8.0`, which Nextflow downloads on first use.
+- Docker installed and accessible to the user running Nextflow for BSA analysis.
+  The default Skyline and summarizer images are pulled from their registries.
+- [`uv`](https://docs.astral.sh/uv/) on `PATH` for the PostgreSQL write-back.
+  It is not needed for discovery-only runs.
+- Read and directory-traversal access to the raw data tree
+  (`/mnt/rawdata` by default).
+- A writable `/scratch` directory for BSA analysis, with enough capacity for
+  concurrently staged raw files and Skyline resources.
+- Write access to the project directory and to the output directory.
+- Network access from the Nextflow host to the PostgreSQL server, and the
+  database environment variables described below.
 
-```bash
-nextflow run main.nf --raw_glob '/path/to/rawdata/{,**/}QC/{,**/}*.raw'
-```
+`psql` is not required.
 
-Multiple search patterns can be supplied through a Nextflow parameters JSON file:
+## Database configuration
 
-```json
-{
-  "raw_glob": [
-    "/mnt/rawdata/instrument1/{,**/}QC/{,**/}*.raw",
-    "/mnt/rawdata/instrument2/{,**/}QC/{,**/}*.raw"
-  ],
-  "allowed_qc_types": ["bsa", "hela"]
-}
-```
+Every run queries PostgreSQL, including discovery-only runs, so the database
+environment must be available even when BSA analysis is disabled.
+`nextflow.config` builds the `nf-sqldb` `qc` connection from these variables;
+`main.nf` and `bin/write_qc.py` also require them for the query and write-back.
 
-```bash
-nextflow run main.nf -params-file params.json
-```
+| Variable | Purpose |
+|---|---|
+| `PGHOST` | PostgreSQL host |
+| `PGPORT` | PostgreSQL port, an integer from 1 to 65535 |
+| `PGDATABASE` | database name |
+| `PGUSER` | database user |
+| `PGPASSWORD` | database password |
+| `PGSCHEMA` | schema holding the QC table |
+| `PGTABLE` | QC table |
+| `PGRAWFILE_COLUMN` | column holding the raw-file name |
 
-## Output and execution
+All eight are required. `PGSCHEMA`, `PGTABLE` and `PGRAWFILE_COLUMN` must match
+`[A-Za-z_][A-Za-z0-9_]*`; they are validated and quoted as SQL identifiers.
+Missing or invalid values fail the workflow before discovery.
 
-- Prints two tab-separated columns without a header: **basename including `.raw`**
-  and **QC processing type**, sorted by basename, one file per line, alongside
-  Nextflow's normal console output.
-- The QC processing type is the name of the file's immediate parent folder.
-  Only `bsa` and `hela` are allowed by default (case-sensitive); other types are
-  discarded before listing or task submission. Override `allowed_qc_types` with
-  a list in a params JSON file as shown above.
-- For example, `/mnt/rawdata/instrument1/QC/bsa/run001.raw` produces
-  `run001.raw<TAB>bsa`. A file directly inside `QC`, or inside `BSA`, is discarded
-  with the default allowlist.
-- Retains `basename`, `qc_type`, and the full `path` as metadata for future database
-  filtering and processing.
-- Files in different directories with the same basename remain separate entries.
-  A database match excludes all files with that extensionless name.
-- If nothing passes the filters, prints
-  `No unprocessed .raw files with an allowed QC processing type found.` and exits
-  successfully. The database query still runs once.
-- Discovery and database filtering occur once per invocation. BSA analysis uses
-  per-file container tasks; there are no polling loops. Each completed BSA
-  summary is written back to PostgreSQL (see "Writing results to PostgreSQL").
-
-## PostgreSQL filtering
-
-Uses `nf-sqldb@0.8.0`, requiring Nextflow 26.04.0 or newer. Nextflow downloads
-this plugin on first use; `psql` is not required. The Nextflow host needs network
-access to PostgreSQL on `bc2-scandium.biozentrum.uni-wuerzburg.de:5432`.
-
-`sqlQuery` reads distinct, non-null values of `rawfile` from table `mslab.qc`
-in database `warscheidlab`, using user `nextflow-qc`. It is called exactly once
-in the workflow, not inside a per-file operator or process. Comparison is exact
-and case-sensitive against the local filename with its final `.raw` extension
-removed. The returned names are held in an in-memory set. This is not a cached
-task, so `-resume` reads a fresh snapshot. A connection or query failure fails
-the workflow rather than treating all local files as unprocessed. This read
-stage does not modify the database; results are written by `WRITE_QC`.
-
-All database settings come from environment variables: `PGHOST`, `PGPORT`,
-`PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSCHEMA`, `PGTABLE`, and `PGRAWFILE_COLUMN`.
-All are required; missing values fail the workflow before querying. Schema,
-table and column names must be simple SQL identifiers and are quoted exactly.
-
-Create a private configuration file from the supplied example:
+Create a private environment file from the supplied example:
 
 ```bash
 cp db.conf.example db.conf
@@ -96,7 +68,7 @@ set +a
 nextflow run main.nf
 ```
 
-Nextflow does not automatically load this file; `set -a` exports its assignments
+Nextflow does not load `db.conf` automatically; `set -a` exports its assignments
 into the environment. For a system-level systemd service, place the file at
 `/etc/nf-massQCerade/db.conf`, restrict it to root with mode `0600`, and add:
 
@@ -106,51 +78,132 @@ EnvironmentFile=/etc/nf-massQCerade/db.conf
 ```
 
 Use plain `NAME='value'` assignments, not `export`, for compatibility with both
-bash and systemd. The example uses single quotes; values containing quotes or
-newlines require careful escaping appropriate to the loader.
+bash and systemd. Values containing quotes or newlines need escaping appropriate
+to the loader.
 
 The local `db.conf` is ignored by Git. No password is hardcoded in the pipeline
-or supplied as a CLI parameter. This configuration does not read `.pgpass`.
-Protect the credential file and avoid sharing resolved Nextflow config dumps,
-which may include the password.
+or supplied as a CLI parameter. Because `PGPASSWORD` is always set, libpq's
+`~/.pgpass` fallback is not used. Protect the credential file and avoid sharing
+resolved Nextflow config dumps, which may include the password.
 
-## Per-file scratch execution
+## Run
 
-`BSA_QC` routes only unprocessed `bsa` files to `SKYLINE_BSA`, then to
-`SUMMARIZE_BSA`, with one raw file per task. `hela` files are listed but do not
-enter this workflow. The database query runs once in the Nextflow JVM, not as
-a task, and does not require scratch space.
+After loading the database environment:
 
-`nextflow.config` applies these defaults to every process, including future ones:
+```bash
+nextflow run main.nf
+```
 
-- Local execution in a unique temporary directory under `/scratch`.
-- Raw inputs copied into that directory (`stageInMode = 'copy'`), leaving source
-  files untouched. Allow sufficient scratch capacity for concurrently staged files.
-- Declared outputs copied back to Nextflow's persistent work directory (normally
-  `work/`) on successful completion, after which the task scratch directory is
-  removed. This is task scratch, not a relocation of the persistent work directory.
+The defaults in `main.nf` are:
 
-For systemd, run Nextflow in the foreground with this project as the working
-directory. The service user needs read/traversal access to `/mnt/rawdata` and
-write/traversal access to `/scratch` and the project working directory. Provision
-`/scratch` permissions before running; the pipeline does not change them.
-A `Type=oneshot` service, optionally triggered by a systemd timer, fits the current
-run-once-and-exit behavior. Docker must also be installed and accessible to the
-service user. Docker execution is enabled in `nextflow.config`; the Wine container
-runs with its default user and output ownership is corrected by Nextflow.
+| Parameter | Default |
+|---|---|
+| `raw_glob` | `/mnt/rawdata/QEplus/QC/{,**/}QEplus046*.raw` |
+| `allowed_qc_types` | `['bsa', 'hela']` |
+| `run_bsa` | `true` |
+| `bsa_template_dir` | `${projectDir}/assets/bsa` |
+| `bsa_document` | `bsa-qc.sky` |
+| `bsa_report_template` | `bsa-qc.skyr` |
+| `bsa_report_name` | `BSA-QC` |
+| `skyline_container` | `proteowizard/pwiz-skyline-i-agree-to-the-vendor-licenses:latest` |
+| `bsa_summary_container` | `ghcr.io/astral-sh/uv:python3.12-bookworm` |
+| `outdir` | `${launchDir}/results` |
+
+The default `raw_glob` is a narrow test pattern for `QEplus046*` files. Override
+it for production runs and quote the pattern so the shell does not expand it:
+
+```bash
+nextflow run main.nf --raw_glob '/mnt/rawdata/**/QC/{,**/}*.raw'
+```
+
+This matches lowercase `.raw` files directly inside, or recursively below,
+directories named exactly `QC`.
+
+Multiple search patterns can be supplied through a Nextflow parameters JSON
+file:
+
+```json
+{
+  "raw_glob": [
+    "/mnt/rawdata/instrument1/{,**/}QC/{,**/}*.raw",
+    "/mnt/rawdata/instrument2/{,**/}QC/{,**/}*.raw"
+  ],
+  "allowed_qc_types": ["bsa", "hela"],
+  "run_bsa": true,
+  "outdir": "/path/to/results"
+}
+```
+
+```bash
+nextflow run main.nf -params-file params.json
+```
+
+`allowed_qc_types` must be a list of non-empty strings; a scalar supplied on the
+command line is rejected. For discovery and database filtering only, use
+`--run_bsa false`. That skips Skyline, resource validation and write-back, but
+still queries PostgreSQL and prints the listing.
+
+## Discovery, filtering and listing
+
+- The immediate parent folder name selects the QC processing type. For example,
+  `/mnt/rawdata/instrument1/QC/bsa/run001.raw` is typed as `bsa`.
+- Only `bsa` and `hela` are allowed by default, case-sensitively. Other types are
+  discarded before listing or task submission. A file whose parent directory is
+  `QC` or `BSA` is discarded with the default allowlist.
+- Each file keeps `basename`, `qc_type` and the full `path` as metadata.
+- The listing has two tab-separated columns without a header: the basename
+  including `.raw`, and the QC processing type. It is sorted by basename, with
+  the full path as a tie-breaker, and is printed alongside Nextflow's normal
+  console output.
+- The database match is against the local filename with its final `.raw`
+  extension removed. A match excludes all local files with that extensionless
+  name. Files in different directories with the same basename otherwise remain
+  separate listing entries.
+- If no files pass the filters, the pipeline prints
+  `No unprocessed .raw files with an allowed QC processing type found.` and exits
+  successfully. The database query still runs once.
+
+Discovery and filtering occur once per invocation. The query runs in the
+Nextflow JVM, not as a task, and does not require scratch space. BSA analysis is
+performed by per-file tasks; there are no polling loops.
+
+## PostgreSQL read
+
+The workflow calls `sqlQuery` exactly once, outside per-file operators and
+processes:
+
+```sql
+SELECT DISTINCT "<PGRAWFILE_COLUMN>" AS rawfile
+FROM "<PGSCHEMA>"."<PGTABLE>"
+WHERE "<PGRAWFILE_COLUMN>" IS NOT NULL
+```
+
+The returned names are held in an in-memory set. Comparison is exact and
+case-sensitive. This is not a cached task, so `-resume` reads a fresh database
+snapshot. A connection or query failure fails the workflow rather than treating
+all local files as unprocessed. The read stage does not modify the database;
+results are written by `WRITE_QC`.
 
 ## BSA Skyline analysis
 
-The pipeline now uses your `assets/bsa/bsa-qc.sky` document and `bsa-qc.skyr`
-report, named `BSA-QC`. The original `bsa.sky` and `bsa.skyr` dummy files are
-retained but no longer selected by default. Override `--bsa_document` and
-`--bsa_report_template` to select other filenames in the resource directory. See `assets/bsa/README.md` for the report contract and template
-requirements. The workflow fails with a clear message if an unprocessed BSA file
-is found while a resource is still a placeholder. The entire resource directory
-is staged per task, including companion libraries. Use a clean document without
-previously imported runs to prevent contaminating the report.
+The repository ships the default resources:
 
-After loading the database environment:
+- `assets/bsa/bsa-qc.sky`: the Skyline document.
+- `assets/bsa/bsa-qc.skyr`: the report template, whose view is named `BSA-QC`.
+
+The defaults select these files. Override `--bsa_template_dir`,
+`--bsa_document`, `--bsa_report_template` and `--bsa_report_name` to use other
+resources. The document and report template must be filenames inside the
+resource directory, not paths. `bsa_report_name` must name a view defined in the
+report template. The entire resource directory is staged for each `SKYLINE_BSA`
+task, including companion libraries.
+
+With `run_bsa` enabled, the workflow rejects a missing resource, or a resource
+whose text still contains `DUMMY_BSA_RESOURCE`, with a clear error when
+unprocessed BSA files are present. Use a clean document without previously
+imported runs to prevent contaminating the report.
+
+Example production invocation:
 
 ```bash
 nextflow run main.nf \
@@ -160,74 +213,213 @@ nextflow run main.nf \
   --outdir '/path/to/results'
 ```
 
-For discovery/database filtering only, use `--run_bsa false`.
+`SKYLINE_BSA` runs one raw file per task using `wine SkylineCmd`, imports the
+native raw file, applies the report template and writes a precursor-level TSV
+report. `SUMMARIZE_BSA` then converts that report into JSON and TSV metrics.
+Duplicate unprocessed BSA basenames within one run fail before task submission
+to prevent overwrites; narrow the search or use separate output directories for
+such files.
+
+### Report contract
+
+The report must be a single-run, single-label, precursor-level report containing
+these columns:
+
+- `PeptideSequence`
+- `PrecursorCharge`
+- `BestRetentionTime`
+- `TotalArea`
+- `MaxHeight`
+- `MaxFwhm`
+- `MinStartTime`
+- `MaxEndTime`
+
+Missing columns, empty peptide/charge values and duplicate
+`(PeptideSequence, PrecursorCharge)` rows fail the summary.
+
+### Containers
 
 The Skyline image defaults to
 `proteowizard/pwiz-skyline-i-agree-to-the-vendor-licenses:latest`; override
 `--skyline_container` with a tested tag or digest for reproducible production
 runs. By using this image you agree to the vendor licenses described by its
-publisher. It runs `wine SkylineCmd` and imports the native raw file directly.
+publisher.
+
 The summarizer runs `uv run --no-project python` in
-`ghcr.io/astral-sh/uv:python3.12-bookworm`, which provides uv and `ps` for Nextflow
-task metrics (override `--bsa_summary_container` with any image that has uv).
+`ghcr.io/astral-sh/uv:python3.12-bookworm`. Override `--bsa_summary_container`
+with an image that provides `uv` (and `ps` if you want Nextflow process metrics).
 
-Each file is published under `results/bsa/<raw-name-without-extension>/`, e.g.
-`results/bsa/QEplus044148/`. Duplicate unprocessed BSA names within one run fail
-before task submission to prevent overwrites; narrow the search or use separate
-output directories for such files. Outputs are:
+### Outputs
 
-- `skyline/bsa.sky`, its generated cache/companion files, and `skyline/skyline.log`.
+Each raw file is published under `${params.outdir}/bsa/<raw-name-without-extension>/`,
+for example `results/bsa/QEplus044148/`:
+
+```text
+results/bsa/<run_id>/
+├── skyline/
+│   ├── bsa.sky
+│   ├── bsa.skyd
+│   ├── peptides.tsv
+│   └── skyline.log
+├── bsa_metrics.json
+├── bsa_peptide_metrics.tsv
+└── qc_writeback.json
+```
+
+Skyline may create additional companion/cache files in `skyline/`.
+
+- `skyline/bsa.sky`: the resulting Skyline document.
 - `skyline/peptides.tsv`: the original precursor-level report.
-- `skyline/chromatograms.tsv`: precursor and product traces defined by the template.
-- `bsa_peptide_metrics.tsv`: one metrics row per target peptide and precursor charge.
-- `bsa_metrics.json`: filename, QC type, status, and a generic `results` field
-  containing the QC-specific results as a JSON array with one object per precursor.
-  A peptide is counted as detected if any of its charge states is detected. The
-  results include no averages/medians, source path or peak-shape definition text.
+- `skyline/skyline.log`: Skyline command output.
+- `bsa_peptide_metrics.tsv`: one metrics row per target peptide and precursor
+  charge.
+- `bsa_metrics.json`: an object with `rawfile` (including `.raw`), `qc_type`,
+  `status` and `results`.
+- `qc_writeback.json`: the write-back receipt, described below.
 
-Each row includes `precursor_charge` and `detected`. Intensity is the integrated
-area for that precursor. Retention time, peak height, FWHM and boundary asymmetry
-are also reported per precursor, without aggregation across charge states.
-RT and FWHM are in minutes. Peak shape is a
-**boundary-asymmetry proxy**, not a tailing factor; see the resource README.
-A precursor is considered detected if RT is non-negative and area is positive; this
-is not a validated identification/quality threshold. Missing metrics stay null
-(JSON) or blank (TSV). The summary status is `ok` only if all target peptide
-sequences are detected, `missing_peptides` if some are detected, and
-`no_detected_peptides` if none are detected (including an empty report).
-Duplicate precursor rows or missing report columns fail the summary to catch
-incompatible report definitions.
+`results` is a JSON array with one object per precursor. The fields are
+`peptide`, `precursor_charge`, `detected`, `retention_time_min`,
+`intensity_area`, `peak_height`, `peak_width_fwhm_min` and
+`boundary_asymmetry`. The TSV uses the same column order.
+
+Intensity is the integrated area for that precursor. Retention time, peak height,
+FWHM and boundary asymmetry are reported per precursor, without aggregation
+across charge states. RT and FWHM are in minutes. Peak shape is a
+**boundary-asymmetry proxy**, not a tailing factor:
+
+```text
+boundary_asymmetry = (MaxEndTime - BestRetentionTime)
+                     / (BestRetentionTime - MinStartTime)
+```
+
+It is reported only when the precursor is detected and
+`MinStartTime < BestRetentionTime < MaxEndTime`; otherwise it is null.
+
+A precursor is considered detected if both `BestRetentionTime` and `TotalArea`
+are present and finite, RT is non-negative and area is positive. This is not a
+validated identification or quality threshold. All metrics for an undetected
+precursor are null in JSON and blank in TSV. A detected precursor can still have
+an individual metric null or blank when its value is missing or non-finite
+(blank, `#N/A`, `N/A`, `NA`, `NaN`).
+
+A peptide is counted as detected if any of its charge states is detected. The
+summary status is:
+
+- `ok` if all target peptide sequences are detected,
+- `missing_peptides` if some are detected,
+- `no_detected_peptides` if none are detected, including an empty report.
+
+The summary intentionally contains no averages, medians, source path or
+peak-shape definition text. Database provenance is stored separately in
+`processing_software`.
 
 ## Writing results to PostgreSQL
 
 After `SUMMARIZE_BSA` succeeds, `WRITE_QC` (`modules/write_qc.nf`,
 `bin/write_qc.py`) writes one row per raw file to the configured table
-(`PGSCHEMA.PGTABLE`), which must have these columns:
+(`PGSCHEMA.PGTABLE`). The table must have these columns:
 
 | Column | Value |
 |---|---|
-| `PGRAWFILE_COLUMN` (`rawfile`) | raw name without `.raw` (foreign key to `instruments`) |
+| `PGRAWFILE_COLUMN` (for example `rawfile`) | raw name without `.raw` |
 | `qc_type` | `bsa` |
-| `processing_software` | JSON: Skyline container and runtime version, document and report template/name, SHA-256 hashes for the `.sky` and `.skyr` inputs, and summarizer script, SHA-256 and container |
+| `processing_software` | JSON provenance object, described below |
 | `status` | `ok`, `missing_peptides` or `no_detected_peptides` |
 | `results` | JSON array from `bsa_metrics.json` (one object per precursor) |
 
-The writer runs in one transaction under a `SHARE ROW EXCLUSIVE` table lock. It
-updates an existing row with the same `rawfile` and `qc_type`, otherwise it inserts
-one (the table has no unique key, so `ON CONFLICT` is not used). Values are bound
-parameters and identifiers are validated and quoted. The database role needs
-`SELECT`, `INSERT` and `UPDATE` on the table (granted to `nextflow-qc`). If the
-write fails, for example on a foreign-key violation for an unknown rawfile, the
-task fails and nothing is committed. After the commit, `qc_writeback.json`
-(`rawfile`, `qc_type`, `inserted` or `updated`) is published next to the other
-results.
+`processing_software` has this shape:
 
-`WRITE_QC` runs on the Nextflow host, not in a container, so that it inherits the
-`PG*` variables without embedding credentials in task scripts. The host's
-needs [uv](https://docs.astral.sh/uv/) on `PATH`. The task runs
-`uv run --project <pipeline dir> python bin/write_qc.py`, which creates a virtual
+```json
+{
+  "skyline": {
+    "container": "<skyline_container>",
+    "document": "<bsa_document>",
+    "report_template": "<bsa_report_template>",
+    "report_name": "<bsa_report_name>",
+    "version": "<Skyline software_version from the generated bsa.sky>",
+    "document_sha256": "<SHA-256 of the input .sky file>",
+    "report_template_sha256": "<SHA-256 of the input .skyr file>"
+  },
+  "summary": {
+    "script": "summarize_bsa.py",
+    "sha256": "<SHA-256 of bin/summarize_bsa.py>",
+    "container": "<bsa_summary_container>"
+  }
+}
+```
+
+The writer runs in one transaction with a 60-second lock timeout under a
+`SHARE ROW EXCLUSIVE` table lock. It updates rows matching both the rawfile and
+`qc_type`, or inserts a row if none match. The supplied schema has no unique key,
+so `ON CONFLICT` is not used. Values are bound parameters, and identifiers are
+validated and quoted. The database role needs `USAGE` on the schema and
+`SELECT`, `INSERT` and `UPDATE` on the table.
+
+A database failure, such as a foreign-key violation for a rawfile that is not
+registered in the referenced table, rolls back the transaction and fails the
+task. No receipt is written. After a successful commit, `qc_writeback.json` is
+published next to the other results:
+
+```json
+{
+  "rawfile": "QEplus044148",
+  "qc_type": "bsa",
+  "action": "inserted"
+}
+```
+
+`action` is `inserted` or `updated`. The receipt is written after the commit, so
+if only the receipt cannot be written, the row is already committed but the task
+fails; rerunning refreshes the receipt.
+
+`WRITE_QC` runs on the Nextflow host with `container null`, `scratch false` and
+`cache false`, so it inherits the `PG*` variables without embedding credentials
+in task scripts or container configuration. The host needs
+[uv](https://docs.astral.sh/uv/) on `PATH`. The task invokes `bin/write_qc.py`
+through `uv run --project <pipeline dir> python ...`, which creates a virtual
 environment from `pyproject.toml` (psycopg 3 with bundled libpq) on first use, so
-nothing needs to be installed with pip.
-For TLS, libpq honors `PGSSLMODE`, `PGSSLROOTCERT` and related variables.
+nothing needs to be installed with pip. For TLS, libpq honors `PGSSLMODE`,
+`PGSSLROOTCERT` and related variables.
 
-Run the tests with `uv run python -m unittest discover -s tests`.
+## Execution and scratch
+
+`nextflow.config` sets these defaults:
+
+- Local execution.
+- A unique temporary task directory under `/scratch`.
+- `stageInMode = 'copy'`, so inputs are copied into scratch and source files are
+  left untouched. Allow sufficient scratch capacity for concurrently staged
+  files.
+- Docker execution with `fixOwnership = true`. The Skyline Wine container runs
+  with its default user, and Nextflow corrects output ownership afterwards.
+
+The BSA and write-back processes publish their outputs to `${params.outdir}`
+with `mode: 'copy'`; the outputs also remain in Nextflow's persistent work
+directory as usual.
+
+`WRITE_QC` opts out of scratch and containers, as described above. The other
+processes use the defaults: `SKYLINE_BSA` requests 2 CPUs and 8 GB, and
+`SUMMARIZE_BSA` requests 1 CPU and 1 GB.
+
+For systemd, run Nextflow in the foreground with this project as the working
+directory. The service user needs read/traversal access to `/mnt/rawdata` and
+write/traversal access to `/scratch`, the project working directory and the
+output directory. Provision `/scratch` permissions before running; the pipeline
+does not change them. A `Type=oneshot` service, optionally triggered by a systemd
+timer, fits the current run-once-and-exit behavior. Docker must also be installed
+and accessible to the service user.
+
+`-resume` reuses successful `SKYLINE_BSA` and `SUMMARIZE_BSA` tasks, but the
+database read is always fresh and `WRITE_QC` always runs again. Re-running the
+writer updates the existing result row.
+
+## Tests
+
+Run the tests from the project directory:
+
+```bash
+uv run python -m unittest discover -s tests
+```
+
+The tests do not need a database. SQL write tests use a mocked connection and are
+skipped if psycopg is not available.
