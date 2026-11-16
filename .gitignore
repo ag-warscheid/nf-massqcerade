@@ -2,3 +2,5 @@
 /work/
 .nextflow.log*
 /db.conf
+/results/
+/.venv/

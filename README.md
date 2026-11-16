@@ -61,7 +61,8 @@ nextflow run main.nf -params-file params.json
   `No unprocessed .raw files with an allowed QC processing type found.` and exits
   successfully. The database query still runs once.
 - Discovery and database filtering occur once per invocation. BSA analysis uses
-  per-file container tasks; there are no polling loops or database writes.
+  per-file container tasks; there are no polling loops. Each completed BSA
+  summary is written back to PostgreSQL (see "Writing results to PostgreSQL").
 
 ## PostgreSQL filtering
 
@@ -75,8 +76,8 @@ in the workflow, not inside a per-file operator or process. Comparison is exact
 and case-sensitive against the local filename with its final `.raw` extension
 removed. The returned names are held in an in-memory set. This is not a cached
 task, so `-resume` reads a fresh snapshot. A connection or query failure fails
-the workflow rather than treating all local files as unprocessed. This stage
-does not insert or update database rows.
+the workflow rather than treating all local files as unprocessed. This read
+stage does not modify the database; results are written by `WRITE_QC`.
 
 All database settings come from environment variables: `PGHOST`, `PGPORT`,
 `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSCHEMA`, `PGTABLE`, and `PGRAWFILE_COLUMN`.
@@ -166,8 +167,9 @@ The Skyline image defaults to
 `--skyline_container` with a tested tag or digest for reproducible production
 runs. By using this image you agree to the vendor licenses described by its
 publisher. It runs `wine SkylineCmd` and imports the native raw file directly.
-The summarizer uses `python:3.12-bookworm`, which includes `ps` for Nextflow task
-metrics (override `--bsa_summary_container`).
+The summarizer runs `uv run --no-project python` in
+`ghcr.io/astral-sh/uv:python3.12-bookworm`, which provides uv and `ps` for Nextflow
+task metrics (override `--bsa_summary_container` with any image that has uv).
 
 Each file is published under `results/bsa/<raw-name-without-extension>/`, e.g.
 `results/bsa/QEplus044148/`. Duplicate unprocessed BSA names within one run fail
@@ -177,25 +179,55 @@ output directories for such files. Outputs are:
 - `skyline/bsa.sky`, its generated cache/companion files, and `skyline/skyline.log`.
 - `skyline/peptides.tsv`: the original precursor-level report.
 - `skyline/chromatograms.tsv`: precursor and product traces defined by the template.
-- `bsa_peptide_metrics.tsv`: per-peptide metrics, combining detected charge states.
-- `bsa_metrics.json`: filename, QC type, detection counts and a `peptides` array
-  containing a separate metrics object for each target peptide. It includes no
-  across-peptide averages/medians, source path or peak-shape definition text.
+- `bsa_peptide_metrics.tsv`: one metrics row per target peptide and precursor charge.
+- `bsa_metrics.json`: filename, QC type, status, and a generic `results` field
+  containing the QC-specific results as a JSON array with one object per precursor.
+  A peptide is counted as detected if any of its charge states is detected. The
+  results include no averages/medians, source path or peak-shape definition text.
 
-Intensity is integrated area: charge-state areas are summed per peptide.
-Retention time, peak height, FWHM and boundary-asymmetry values are median-aggregated
-only within a peptide if it has multiple detected charge states. No metrics are
-aggregated across different peptides. Your current template has one charge state
-per peptide, so each peptide's measurements are preserved directly.
+Each row includes `precursor_charge` and `detected`. Intensity is the integrated
+area for that precursor. Retention time, peak height, FWHM and boundary asymmetry
+are also reported per precursor, without aggregation across charge states.
 RT and FWHM are in minutes. Peak shape is a
 **boundary-asymmetry proxy**, not a tailing factor; see the resource README.
-A precursor is considered detected if RT is present and area is positive; this
+A precursor is considered detected if RT is non-negative and area is positive; this
 is not a validated identification/quality threshold. Missing metrics stay null
-(JSON) or blank (TSV), and a run with no detected peptides is flagged rather than
-assigned zero-valued measurements. Duplicate precursor rows or missing report
-columns fail the summary to catch incompatible report definitions.
+(JSON) or blank (TSV). The summary status is `ok` only if all target peptide
+sequences are detected, `missing_peptides` if some are detected, and
+`no_detected_peptides` if none are detected (including an empty report).
+Duplicate precursor rows or missing report columns fail the summary to catch
+incompatible report definitions.
 
-No successful-run records are written to PostgreSQL yet. Without a later DB
-update stage, a subsequent invocation can select the same raw file again.
+## Writing results to PostgreSQL
 
-Run summary tests with `python3 -m unittest discover -s tests`.
+After `SUMMARIZE_BSA` succeeds, `WRITE_QC` (`modules/write_qc.nf`,
+`bin/write_qc.py`) writes one row per raw file to the configured table
+(`PGSCHEMA.PGTABLE`), which must have these columns:
+
+| Column | Value |
+|---|---|
+| `PGRAWFILE_COLUMN` (`rawfile`) | raw name without `.raw` (foreign key to `instruments`) |
+| `qc_type` | `bsa` |
+| `processing_software` | JSON: Skyline container, document, report template/name, and summarizer script, SHA-256 and container |
+| `status` | `ok`, `missing_peptides` or `no_detected_peptides` |
+| `results` | JSON array from `bsa_metrics.json` (one object per precursor) |
+
+The writer runs in one transaction under a `SHARE ROW EXCLUSIVE` table lock. It
+updates an existing row with the same `rawfile` and `qc_type`, otherwise it inserts
+one (the table has no unique key, so `ON CONFLICT` is not used). Values are bound
+parameters and identifiers are validated and quoted. The database role needs
+`SELECT`, `INSERT` and `UPDATE` on the table (granted to `nextflow-qc`). If the
+write fails, for example on a foreign-key violation for an unknown rawfile, the
+task fails and nothing is committed. After the commit, `qc_writeback.json`
+(`rawfile`, `qc_type`, `inserted` or `updated`) is published next to the other
+results.
+
+`WRITE_QC` runs on the Nextflow host, not in a container, so that it inherits the
+`PG*` variables without embedding credentials in task scripts. The host's
+needs [uv](https://docs.astral.sh/uv/) on `PATH`. The task runs
+`uv run --project <pipeline dir> python bin/write_qc.py`, which creates a virtual
+environment from `pyproject.toml` (psycopg 3 with bundled libpq) on first use, so
+nothing needs to be installed with pip.
+For TLS, libpq honors `PGSSLMODE`, `PGSSLROOTCERT` and related variables.
+
+Run the tests with `uv run python -m unittest discover -s tests`.

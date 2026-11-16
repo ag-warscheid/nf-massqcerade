@@ -4,8 +4,6 @@ import argparse
 import csv
 import json
 import math
-from collections import defaultdict
-from statistics import median
 
 REQUIRED = ('PeptideSequence', 'PrecursorCharge', 'BestRetentionTime', 'TotalArea',
             'MaxHeight', 'MaxFwhm', 'MinStartTime', 'MaxEndTime')
@@ -18,18 +16,13 @@ def number(value):
     return result if math.isfinite(result) else None
 
 
-def middle(values):
-    available = [value for value in values if value is not None]
-    return median(available) if available else None
-
-
 def summarize(report):
-    groups = defaultdict(list)
+    peptides = []
     seen = set()
+    detected_peptides = set()
     with open(report, newline='', encoding='utf-8-sig') as handle:
         reader = csv.DictReader(handle, delimiter='\t')
-        # Peak height is optional: the supplied BSA-QC report does not export it.
-        missing = (set(REQUIRED) - {'MaxHeight'}) - set(reader.fieldnames or [])
+        missing = set(REQUIRED) - set(reader.fieldnames or [])
         if missing:
             raise ValueError(f"Skyline report is missing columns: {', '.join(sorted(missing))}")
         for row in reader:
@@ -47,27 +40,30 @@ def summarize(report):
             shape = ((end - rt) / (rt - start)
                      if detected and start is not None and end is not None and start < rt < end
                      else None)
-            groups[key[0]].append(dict(values, detected=detected, shape=shape))
-    peptides = []
-    for peptide, targets in sorted(groups.items()):
-        detected = [target for target in targets if target['detected']]
-        peptides.append({
-            'peptide': peptide,
-            'target_precursors': len(targets),
-            'detected_precursors': len(detected),
-            'retention_time_min': middle([target['BestRetentionTime'] for target in detected]),
-            'intensity_area': sum(target['TotalArea'] for target in detected) if detected else None,
-            'peak_height': middle([target['MaxHeight'] for target in detected]),
-            'peak_width_fwhm_min': middle([target['MaxFwhm'] for target in detected]),
-            'boundary_asymmetry': middle([target['shape'] for target in detected]),
-        })
-    detected = [peptide for peptide in peptides if peptide['detected_precursors']]
+            if detected:
+                detected_peptides.add(key[0])
+            peptides.append({
+                'peptide': key[0],
+                'precursor_charge': key[1],
+                'detected': detected,
+                'retention_time_min': rt if detected else None,
+                'intensity_area': area if detected else None,
+                'peak_height': values['MaxHeight'] if detected else None,
+                'peak_width_fwhm_min': values['MaxFwhm'] if detected else None,
+                'boundary_asymmetry': shape,
+            })
+    peptides.sort(key=lambda peptide: (peptide['peptide'], peptide['precursor_charge']))
+    target_peptides = {peptide for peptide, _ in seen}
+    if not detected_peptides:
+        status = 'no_detected_peptides'
+    elif detected_peptides == target_peptides:
+        status = 'ok'
+    else:
+        status = 'missing_peptides'
     summary = {
         'qc_type': 'bsa',
-        'status': 'ok' if detected else 'no_detected_peptides',
-        'target_peptides': len(peptides),
-        'detected_peptides': len(detected),
-        'peptides': peptides,
+        'status': status,
+        'results': peptides,
     }
     return summary, peptides
 
@@ -84,7 +80,7 @@ def main():
     with open(args.summary, 'w', encoding='utf-8') as handle:
         json.dump(summary, handle, indent=2, allow_nan=False)
         handle.write('\n')
-    columns = ('peptide', 'target_precursors', 'detected_precursors', 'retention_time_min',
+    columns = ('peptide', 'precursor_charge', 'detected', 'retention_time_min',
                'intensity_area', 'peak_height', 'peak_width_fwhm_min', 'boundary_asymmetry')
     with open(args.peptides, 'w', newline='', encoding='utf-8') as handle:
         writer = csv.DictWriter(handle, fieldnames=columns, delimiter='\t')

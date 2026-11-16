@@ -1,0 +1,14 @@
+[project]
+name = "nf-massqcerade"
+version = "0.1.0"
+description = "Python helpers for the nf-massQCerade mass-spec QC pipeline"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    # The binary extra bundles libpq, so no system PostgreSQL client library is needed.
+    "psycopg[binary]>=3.2,<4",
+]
+
+[tool.uv]
+# Scripts and tests, not an installable package.
+package = false

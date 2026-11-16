@@ -29,8 +29,6 @@ process SKYLINE_BSA {
         --report-name='${report_name}' \\
         --report-format=tsv --report-invariant \\
         --report-file=skyline/peptides.tsv \\
-        --chromatogram-precursors --chromatogram-products \\
-        --chromatogram-file=skyline/chromatograms.tsv \\
         > skyline/skyline.log 2>&1
     test -s skyline/peptides.tsv
     """
@@ -53,7 +51,7 @@ process SUMMARIZE_BSA {
     script:
     def basename = metadata.basename.replace("'", "'\"'\"'")
     """
-    python3 ${summarizer} --report peptides.tsv \\
+    uv run --no-project python ${summarizer} --report peptides.tsv \\
         --rawfile '${basename}' \\
         --summary bsa_metrics.json --peptides bsa_peptide_metrics.tsv
     """

@@ -4,21 +4,22 @@ nextflow.enable.dsl = 2
 
 // Optional directory levels below QC include files directly in QC.
 //params.raw_glob = '/mnt/rawdata/**/QC/{,**/}*.raw'
-params.raw_glob = '/mnt/rawdata/**/QC/{,**/}QEplus044148.raw'
+params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}QEplus046889.raw'
 params.allowed_qc_types = ['bsa', 'hela']
 
 include { sqlQuery } from 'plugin/nf-sqldb'
-
 params.run_bsa = true
+
 params.bsa_template_dir = "${projectDir}/assets/bsa"
 params.bsa_document = 'bsa-qc.sky'
 params.bsa_report_template = 'bsa-qc.skyr'
 params.bsa_report_name = 'BSA-QC'
 params.skyline_container = 'proteowizard/pwiz-skyline-i-agree-to-the-vendor-licenses:latest'
-params.bsa_summary_container = 'python:3.12-bookworm'
+params.bsa_summary_container = 'ghcr.io/astral-sh/uv:python3.12-bookworm'
 params.outdir = "${launchDir}/results"
 
 include { BSA_QC } from './modules/bsa_qc'
+include { WRITE_QC } from './modules/write_qc'
 
 workflow {
     // Fail without logging credentials if the environment file was not loaded.
@@ -97,6 +98,11 @@ workflow {
                 tuple(metadata + [run_id: metadata.path.baseName], metadata.path, template_dir)
             }
         BSA_QC(bsa_inputs)
+        WRITE_QC(
+            BSA_QC.out.metrics,
+            file("${projectDir}/bin/write_qc.py", checkIfExists: true),
+            file("${projectDir}/bin/summarize_bsa.py", checkIfExists: true)
+        )
     }
 
     unprocessed_files

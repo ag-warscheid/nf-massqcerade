@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Write a completed BSA summary to PostgreSQL (requires psycopg 3; run via uv)."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+
+REQUIRED_ENV = ('PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD',
+                'PGSCHEMA', 'PGTABLE', 'PGRAWFILE_COLUMN')
+BSA_STATUSES = ('ok', 'missing_peptides', 'no_detected_peptides')
+
+
+def database_settings(environ):
+    missing = [name for name in REQUIRED_ENV if not environ.get(name)]
+    if missing:
+        raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
+    identifiers = tuple(environ[name] for name in ('PGSCHEMA', 'PGTABLE', 'PGRAWFILE_COLUMN'))
+    if any(not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) for name in identifiers):
+        raise ValueError('PGSCHEMA, PGTABLE and PGRAWFILE_COLUMN must be simple SQL identifiers')
+    port = environ['PGPORT']
+    if not re.fullmatch(r'[0-9]{1,5}', port) or not 1 <= int(port) <= 65535:
+        raise ValueError('PGPORT must be an integer between 1 and 65535')
+    # libpq also honors optional PGSSLMODE, PGSSLROOTCERT, etc. from the environment.
+    connection = dict(host=environ['PGHOST'], port=int(port), dbname=environ['PGDATABASE'],
+                      user=environ['PGUSER'], password=environ['PGPASSWORD'], connect_timeout=30)
+    return connection, identifiers
+
+
+def load_summary(path, rawfile):
+    with open(path, encoding='utf-8') as handle:
+        summary = json.load(handle)
+    if not isinstance(summary, dict):
+        raise ValueError('Summary must be a JSON object')
+    if not rawfile or summary.get('rawfile') != rawfile + '.raw':
+        raise ValueError('Summary filename does not match the extensionless database rawfile')
+    if summary.get('qc_type') != 'bsa' or summary.get('status') not in BSA_STATUSES:
+        raise ValueError('Summary must contain a BSA QC type and a recognized completion status')
+    if not isinstance(summary.get('results'), list):
+        raise ValueError('BSA results must be a JSON array')
+    # Reject non-standard NaN/Infinity values accepted by Python's JSON decoder.
+    json.dumps(summary, allow_nan=False)
+    return summary
+
+
+def write_summary(connection, identifiers, rawfile, summary, software):
+    from psycopg import sql
+    from psycopg.types.json import Json
+
+    schema, table, column = identifiers
+    target = sql.Identifier(schema, table)
+    raw_column = sql.Identifier(column)
+    # The supplied DDL has no unique key, so ON CONFLICT is not available.
+    # Serialize update/insert transactions, including concurrent workflow invocations.
+    with connection.transaction():
+        with connection.cursor() as cursor:
+            cursor.execute("SET LOCAL lock_timeout = '60s'")
+            cursor.execute(sql.SQL('LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE').format(target))
+            cursor.execute(sql.SQL('''
+                UPDATE {} SET processing_software = %s, status = %s, results = %s
+                WHERE {} = %s AND qc_type = %s
+            ''').format(target, raw_column),
+                           (Json(software), summary['status'], Json(summary['results']),
+                            rawfile, summary['qc_type']))
+            if cursor.rowcount:
+                return 'updated'
+            cursor.execute(sql.SQL('''
+                INSERT INTO {} ({}, qc_type, processing_software, status, results)
+                VALUES (%s, %s, %s, %s, %s)
+            ''').format(target, raw_column),
+                           (rawfile, summary['qc_type'], Json(software),
+                            summary['status'], Json(summary['results'])))
+            return 'inserted'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--summary', required=True)
+    parser.add_argument('--rawfile', required=True, help='Extensionless database raw name')
+    parser.add_argument('--processing-software', required=True, help='Software provenance as JSON')
+    parser.add_argument('--summarizer', required=True, help='Summarizer source for SHA-256 provenance')
+    parser.add_argument('--receipt', required=True)
+    args = parser.parse_args()
+    try:
+        settings, identifiers = database_settings(os.environ)
+        summary = load_summary(args.summary, args.rawfile)
+        software = json.loads(args.processing_software)
+        if not isinstance(software, dict):
+            raise ValueError('Processing software must be a JSON object')
+        software['summary'] = {
+            'script': 'summarize_bsa.py',
+            'sha256': hashlib.sha256(Path(args.summarizer).read_bytes()).hexdigest(),
+            'container': software.pop('summary_container'),
+        }
+        json.dumps(software, allow_nan=False)
+        import psycopg
+        with psycopg.connect(**settings) as connection:
+            action = write_summary(connection, identifiers, args.rawfile, summary, software)
+        # Only produce an output after the transaction has committed.
+        Path(args.receipt).write_text(json.dumps({
+            'rawfile': args.rawfile, 'qc_type': summary['qc_type'], 'action': action,
+        }, indent=2) + '\n', encoding='utf-8')
+    except ImportError:
+        print('QC write-back requires psycopg 3: run it with `uv run` from the project directory', file=sys.stderr)
+        return 1
+    except Exception as error:
+        diag = getattr(error, 'diag', None)
+        if diag is not None and type(error).__name__ == 'ForeignKeyViolation':
+            # Constraint/table names are schema metadata, not user data.
+            print(f'QC write-back failed: rawfile {args.rawfile!r} is not registered in the '
+                  f'rawfiles table (constraint {diag.constraint_name!r} on '
+                  f'{diag.schema_name}.{diag.table_name}).', file=sys.stderr)
+            print('Check the rawfiles table: the name must exist there exactly '
+                  '(extensionless) before QC results can be written. '
+                  'No receipt was written.', file=sys.stderr)
+            return 1
+        # Database errors can include connection details or SQL values. Do not log them.
+        print(f'QC write-back failed ({type(error).__name__}); no receipt was written. '
+              'Check database access, the input summary and the foreign-key rawfile.', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
