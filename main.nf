@@ -3,8 +3,8 @@
 nextflow.enable.dsl = 2
 
 // Optional directory levels below QC include files directly in QC.
-//params.raw_glob = '/mnt/rawdata/**/QC/{,**/}*.raw'
-params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}QEplus046*.raw'
+params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}*.raw'
+//params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}QEplus046*.raw'
 params.allowed_qc_types = ['bsa', 'hela']
 
 include { sqlQuery } from 'plugin/nf-sqldb'
@@ -110,16 +110,6 @@ workflow {
 
     unprocessed_files
         .toList()
-        .view { discovered_files ->
-            if (discovered_files.isEmpty()) {
-                return 'No unprocessed .raw files with an allowed QC processing type found.'
-            }
-
-            discovered_files
-                .sort { a, b ->
-                    (a.basename <=> b.basename) ?: (a.path.toString() <=> b.path.toString())
-                }
-                .collect { "${it.basename}\t${it.qc_type}" }
-                .join('\n')
-        }
+        .filter { discovered_files -> discovered_files.isEmpty() }
+        .view { 'No unprocessed .raw files with an allowed QC processing type found.' }
 }

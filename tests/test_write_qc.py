@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -42,6 +43,36 @@ class ValidationTests(unittest.TestCase):
         for port in ('0', '65536', '-1', 'abc'):
             with self.subTest(port=port), self.assertRaises(ValueError):
                 module.database_settings({**ENV, 'PGPORT': port})
+
+    def test_skyline_provenance_includes_runtime_version_and_input_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            document = Path(directory) / 'bsa-qc.sky'
+            report_template = Path(directory) / 'bsa-qc.skyr'
+            result_document = Path(directory) / 'bsa.sky'
+            document_bytes = (b'<?xml version="1.0"?>'
+                              b'<srm_settings software_version="Skyline 26.1"/>')
+            report_bytes = b'<views><view name="BSA-QC"/></views>\n'
+            document.write_bytes(document_bytes)
+            report_template.write_bytes(report_bytes)
+            result_document.write_text(
+                '<srm_settings software_version="Skyline-daily 26.11"/>', encoding='utf-8')
+
+            provenance = module.skyline_provenance(document, report_template, result_document)
+
+            self.assertEqual(provenance, {
+                'version': 'Skyline-daily 26.11',
+                'document_sha256': hashlib.sha256(document_bytes).hexdigest(),
+                'report_template_sha256': hashlib.sha256(report_bytes).hexdigest(),
+            })
+
+    def test_skyline_provenance_requires_runtime_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            document = Path(directory) / 'bsa-qc.sky'
+            report_template = Path(directory) / 'bsa-qc.skyr'
+            result_document = Path(directory) / 'bsa.sky'
+            result_document.write_text('<srm_settings/>', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'software_version'):
+                module.skyline_provenance(document, report_template, result_document)
 
     def test_all_completed_statuses_are_persistable(self):
         for status in module.BSA_STATUSES:

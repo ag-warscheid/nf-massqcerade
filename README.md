@@ -10,11 +10,10 @@ On each invocation it:
    (`bsa` and `hela` by default).
 3. Removes files whose extensionless name is already present in the configured
    PostgreSQL table.
-4. Prints the remaining basenames and QC types.
-5. For every unprocessed `bsa` file, runs Skyline, summarizes the BSA report and
+4. For every unprocessed `bsa` file, runs Skyline, summarizes the BSA report and
    writes the results back to PostgreSQL.
 
-`hela` files are listed but are not analyzed yet.
+`hela` files are discovered but are not analyzed yet.
 
 ## Requirements
 
@@ -141,24 +140,20 @@ nextflow run main.nf -params-file params.json
 `allowed_qc_types` must be a list of non-empty strings; a scalar supplied on the
 command line is rejected. For discovery and database filtering only, use
 `--run_bsa false`. That skips Skyline, resource validation and write-back, but
-still queries PostgreSQL and prints the listing.
+still queries PostgreSQL.
 
-## Discovery, filtering and listing
+## Discovery and filtering
 
 - The immediate parent folder name selects the QC processing type. For example,
   `/mnt/rawdata/instrument1/QC/bsa/run001.raw` is typed as `bsa`.
 - Only `bsa` and `hela` are allowed by default, case-sensitively. Other types are
-  discarded before listing or task submission. A file whose parent directory is
+  discarded before task submission. A file whose parent directory is
   `QC` or `BSA` is discarded with the default allowlist.
 - Each file keeps `basename`, `qc_type` and the full `path` as metadata.
-- The listing has two tab-separated columns without a header: the basename
-  including `.raw`, and the QC processing type. It is sorted by basename, with
-  the full path as a tie-breaker, and is printed alongside Nextflow's normal
-  console output.
 - The database match is against the local filename with its final `.raw`
   extension removed. A match excludes all local files with that extensionless
   name. Files in different directories with the same basename otherwise remain
-  separate listing entries.
+  separate candidates.
 - If no files pass the filters, the pipeline prints
   `No unprocessed .raw files with an allowed QC processing type found.` and exits
   successfully. The database query still runs once.
