@@ -4,7 +4,7 @@ nextflow.enable.dsl = 2
 
 // Optional directory levels below QC include files directly in QC.
 //params.raw_glob = '/mnt/rawdata/**/QC/{,**/}*.raw'
-params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}QEplus046889.raw'
+params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}QEplus046*.raw'
 params.allowed_qc_types = ['bsa', 'hela']
 
 include { sqlQuery } from 'plugin/nf-sqldb'
@@ -98,10 +98,13 @@ workflow {
                 tuple(metadata + [run_id: metadata.path.baseName], metadata.path, template_dir)
             }
         BSA_QC(bsa_inputs)
+        qc_write_inputs = BSA_QC.out.metrics.join(BSA_QC.out.skyline)
         WRITE_QC(
-            BSA_QC.out.metrics,
+            qc_write_inputs,
             file("${projectDir}/bin/write_qc.py", checkIfExists: true),
-            file("${projectDir}/bin/summarize_bsa.py", checkIfExists: true)
+            file("${projectDir}/bin/summarize_bsa.py", checkIfExists: true),
+            file("${params.bsa_template_dir}/${params.bsa_document}", checkIfExists: true),
+            file("${params.bsa_template_dir}/${params.bsa_report_template}", checkIfExists: true)
         )
     }
 

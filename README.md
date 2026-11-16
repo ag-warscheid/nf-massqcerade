@@ -208,7 +208,7 @@ After `SUMMARIZE_BSA` succeeds, `WRITE_QC` (`modules/write_qc.nf`,
 |---|---|
 | `PGRAWFILE_COLUMN` (`rawfile`) | raw name without `.raw` (foreign key to `instruments`) |
 | `qc_type` | `bsa` |
-| `processing_software` | JSON: Skyline container, document, report template/name, and summarizer script, SHA-256 and container |
+| `processing_software` | JSON: Skyline container and runtime version, document and report template/name, SHA-256 hashes for the `.sky` and `.skyr` inputs, and summarizer script, SHA-256 and container |
 | `status` | `ok`, `missing_peptides` or `no_detected_peptides` |
 | `results` | JSON array from `bsa_metrics.json` (one object per precursor) |
 

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 
 REQUIRED_ENV = ('PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD',
@@ -46,6 +47,22 @@ def load_summary(path, rawfile):
     return summary
 
 
+def skyline_provenance(document_path, report_template_path, result_document_path):
+    """Return the runtime Skyline version and hashes of the analysis resources."""
+    try:
+        result_document = ET.parse(result_document_path).getroot()
+    except ET.ParseError as error:
+        raise ValueError('Skyline result document must be valid XML') from error
+    version = result_document.attrib.get('software_version')
+    if not version:
+        raise ValueError('Skyline result document must declare software_version')
+    return {
+        'version': version,
+        'document_sha256': hashlib.sha256(Path(document_path).read_bytes()).hexdigest(),
+        'report_template_sha256': hashlib.sha256(Path(report_template_path).read_bytes()).hexdigest(),
+    }
+
+
 def write_summary(connection, identifiers, rawfile, summary, software):
     from psycopg import sql
     from psycopg.types.json import Json
@@ -82,6 +99,12 @@ def main():
     parser.add_argument('--rawfile', required=True, help='Extensionless database raw name')
     parser.add_argument('--processing-software', required=True, help='Software provenance as JSON')
     parser.add_argument('--summarizer', required=True, help='Summarizer source for SHA-256 provenance')
+    parser.add_argument('--skyline-document', required=True,
+                        help='Input .sky document for SHA-256 provenance')
+    parser.add_argument('--skyline-report-template', required=True,
+                        help='Input .skyr report template for SHA-256 provenance')
+    parser.add_argument('--skyline-result-document', required=True,
+                        help='Generated .sky document containing the runtime Skyline version')
     parser.add_argument('--receipt', required=True)
     args = parser.parse_args()
     try:
@@ -90,6 +113,11 @@ def main():
         software = json.loads(args.processing_software)
         if not isinstance(software, dict):
             raise ValueError('Processing software must be a JSON object')
+        if not isinstance(software.get('skyline'), dict):
+            raise ValueError('Processing software must contain a Skyline JSON object')
+        software['skyline'].update(skyline_provenance(
+            args.skyline_document, args.skyline_report_template, args.skyline_result_document,
+        ))
         software['summary'] = {
             'script': 'summarize_bsa.py',
             'sha256': hashlib.sha256(Path(args.summarizer).read_bytes()).hexdigest(),

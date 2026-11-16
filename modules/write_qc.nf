@@ -10,9 +10,11 @@ process WRITE_QC {
     publishDir { "${params.outdir}/bsa/${metadata.run_id}" }, mode: 'copy'
 
     input:
-    tuple val(metadata), path(summary, stageAs: 'bsa_metrics.json'), path(peptides)
+    tuple val(metadata), path(summary, stageAs: 'bsa_metrics.json'), path(peptides), path(skyline_artifacts)
     path writer
     path summarizer
+    path skyline_document
+    path skyline_report_template
 
     output:
     tuple val(metadata), path('qc_writeback.json'), emit: receipt
@@ -29,6 +31,9 @@ process WRITE_QC {
     """
     uv run --project '${projectDir}' python ${writer} --summary bsa_metrics.json --rawfile '${rawfile}' \\
         --processing-software '${software}' --summarizer ${summarizer} \\
+        --skyline-document ${skyline_document} \\
+        --skyline-report-template ${skyline_report_template} \\
+        --skyline-result-document ${skyline_artifacts}/bsa.sky \\
         --receipt qc_writeback.json
     """
 }
