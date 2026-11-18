@@ -1,28 +1,11 @@
 #!/usr/bin/env nextflow
 
-nextflow.enable.dsl = 2
-
-// Optional directory levels below QC include files directly in QC.
-params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}*.raw'
-//params.raw_glob = '/mnt/rawdata/QEplus/QC/{,**/}QEplus046*.raw'
-params.allowed_qc_types = ['bsa', 'hela']
-
 include { sqlQuery } from 'plugin/nf-sqldb'
-params.run_bsa = true
-
-params.bsa_template_dir = "${projectDir}/assets/bsa"
-params.bsa_document = 'bsa-qc.sky'
-params.bsa_report_template = 'bsa-qc.skyr'
-params.bsa_report_name = 'BSA-QC'
-params.skyline_container = 'proteowizard/pwiz-skyline-i-agree-to-the-vendor-licenses:latest'
-params.bsa_summary_container = 'ghcr.io/astral-sh/uv:python3.12-bookworm'
-params.outdir = "${launchDir}/results"
-
 include { BSA_QC } from './modules/bsa_qc'
 include { WRITE_QC } from './modules/write_qc'
 
-workflow {
-    // Fail without logging credentials if the environment file was not loaded.
+// Fail without logging credentials if the environment file was not loaded.
+def validateDatabaseEnv() {
     ['PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD',
      'PGSCHEMA', 'PGTABLE', 'PGRAWFILE_COLUMN'].each { name ->
         if (!System.getenv(name)) {
@@ -42,13 +25,31 @@ workflow {
             error 'PGSCHEMA, PGTABLE and PGRAWFILE_COLUMN must be simple SQL identifiers.'
         }
     }
+    return [schema: schema, table: table, column: column]
+}
 
+def validateAllowedQcTypes() {
     if (!(params.allowed_qc_types instanceof List) ||
-        params.allowed_qc_types.any { !(it instanceof String) || it.isEmpty() }) {
+        params.allowed_qc_types.any { type -> !(type instanceof String) || type.isEmpty() }) {
         error 'allowed_qc_types must be a list of non-empty strings (use a params JSON file).'
     }
+}
 
-    raw_files = Channel
+// Params files and the command line may supply run_bsa as a string.
+def bsaEnabled() {
+    def value = params.run_bsa.toString().toLowerCase()
+    if (!(value in ['true', 'false'])) {
+        error 'run_bsa must be true or false.'
+    }
+    return value == 'true'
+}
+
+workflow {
+    def identifiers = validateDatabaseEnv()
+    validateAllowedQcTypes()
+    def runBsa = bsaEnabled()
+
+    raw_files = channel
         .fromPath(params.raw_glob, type: 'file', checkIfExists: false)
         .map { raw_file ->
             // The immediate parent folder selects the future QC processing type.
@@ -61,23 +62,19 @@ workflow {
     // This is not a cached task: even -resume reads a fresh database snapshot.
     processed_names = sqlQuery(
         db: 'qc',
-        query: "SELECT DISTINCT \"${column}\" AS rawfile FROM \"${schema}\".\"${table}\" WHERE \"${column}\" IS NOT NULL"
+        query: "SELECT DISTINCT \"${identifiers.column}\" AS rawfile FROM \"${identifiers.schema}\".\"${identifiers.table}\" WHERE \"${identifiers.column}\" IS NOT NULL"
     ).collect { row -> row.rawfile }.toSet()
 
     unprocessed_files = raw_files
         .filter { metadata -> !processed_names.contains(metadata.path.baseName) }
 
-    def run_bsa = params.run_bsa.toString().toLowerCase()
-    if (!(run_bsa in ['true', 'false'])) {
-        error 'run_bsa must be true or false.'
-    }
-    if (run_bsa == 'true') {
+    if (runBsa) {
         bsa_inputs = unprocessed_files
             .filter { metadata -> metadata.qc_type == 'bsa' }
             .toList()
             .flatMap { records ->
-                def duplicates = records.groupBy { it.path.baseName }
-                    .findAll { name, files -> files.size() > 1 }.keySet()
+                def duplicates = records.groupBy { metadata -> metadata.path.baseName }
+                    .findAll { _name, files -> files.size() > 1 }.keySet()
                 if (duplicates) {
                     error "Duplicate BSA raw names would overwrite results: ${duplicates.join(', ')}. Narrow raw_glob or run separately with different outdir values."
                 }
@@ -97,10 +94,11 @@ workflow {
                 }
                 tuple(metadata + [run_id: metadata.path.baseName], metadata.path, template_dir)
             }
+
         BSA_QC(bsa_inputs)
-        qc_write_inputs = BSA_QC.out.metrics.join(BSA_QC.out.skyline)
+
         WRITE_QC(
-            qc_write_inputs,
+            BSA_QC.out.metrics.join(BSA_QC.out.skyline),
             file("${projectDir}/bin/write_qc.py", checkIfExists: true),
             file("${projectDir}/bin/summarize_bsa.py", checkIfExists: true),
             file("${params.bsa_template_dir}/${params.bsa_document}", checkIfExists: true),

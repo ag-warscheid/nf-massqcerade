@@ -93,11 +93,11 @@ After loading the database environment:
 nextflow run main.nf
 ```
 
-The defaults in `main.nf` are:
+The defaults in `nextflow.config` are:
 
 | Parameter | Default |
 |---|---|
-| `raw_glob` | `/mnt/rawdata/QEplus/QC/{,**/}QEplus046*.raw` |
+| `raw_glob` | `/mnt/rawdata/QEplus/QC/{,**/}*.raw` |
 | `allowed_qc_types` | `['bsa', 'hela']` |
 | `run_bsa` | `true` |
 | `bsa_template_dir` | `${projectDir}/assets/bsa` |
@@ -108,8 +108,10 @@ The defaults in `main.nf` are:
 | `bsa_summary_container` | `ghcr.io/astral-sh/uv:python3.12-bookworm` |
 | `outdir` | `${launchDir}/results` |
 
-The default `raw_glob` is a narrow test pattern for `QEplus046*` files. Override
-it for production runs and quote the pattern so the shell does not expand it:
+The default `raw_glob` matches every lowercase `.raw` file directly inside, or
+recursively below, `/mnt/rawdata/QEplus/QC`. Edit it in `nextflow.config` or
+override it on the command line, quoting the pattern so the shell does not
+expand it:
 
 ```bash
 nextflow run main.nf --raw_glob '/mnt/rawdata/**/QC/{,**/}*.raw'
