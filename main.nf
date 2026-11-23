@@ -5,6 +5,8 @@ include { BSA_QC } from './modules/bsa_qc'
 include { WRITE_BSA_QC } from './modules/write_qc'
 include { WRITE_HELA_QC } from './modules/write_qc'
 include { HELA_QC } from './modules/hela_qc'
+include { CLEANUP_WORKDIRS as CLEANUP_BSA_WORKDIRS; cleanupTargets } from './modules/cleanup'
+include { CLEANUP_WORKDIRS as CLEANUP_HELA_WORKDIRS } from './modules/cleanup'
 
 // Fail without logging credentials if the environment file was not loaded.
 def validateDatabaseEnv() {
@@ -60,6 +62,8 @@ workflow {
     validateAllowedQcTypes()
     def runBsa = flagEnabled('run_bsa')
     def runHela = flagEnabled('run_hela')
+    def cleanupWorkdirs = flagEnabled('cleanup_workdirs')
+    def cleaner = file("${projectDir}/bin/cleanup_workdirs.py", checkIfExists: true)
 
     raw_files = channel
         .fromPath(params.raw_glob, type: 'file', checkIfExists: false)
@@ -109,6 +113,22 @@ workflow {
             file("${params.bsa_template_dir}/${params.bsa_document}", checkIfExists: true),
             file("${params.bsa_template_dir}/${params.bsa_report_template}", checkIfExists: true)
         )
+
+        if (cleanupWorkdirs) {
+            // Only samples whose results were committed to the database (receipt)
+            // lose their task directories; failed samples stay resumable.
+            CLEANUP_BSA_WORKDIRS(
+                WRITE_BSA_QC.out.receipt
+                    .join(BSA_QC.out.skyline)
+                    .join(BSA_QC.out.metrics)
+                    .map { metadata, receipt, skyline, summary, peptides ->
+                        tuple(metadata, receipt, cleanupTargets(
+                            workflow.workDir, [[skyline], [summary, peptides]],
+                            "${params.outdir}/bsa/${metadata.run_id}".toString()))
+                    },
+                cleaner
+            )
+        }
     }
 
     if (runHela) {
@@ -132,6 +152,20 @@ workflow {
             file("${projectDir}/bin/write_qc.py", checkIfExists: true),
             file("${projectDir}/bin/maxquant_extract_metrics.py", checkIfExists: true)
         )
+
+        if (cleanupWorkdirs) {
+            CLEANUP_HELA_WORKDIRS(
+                WRITE_HELA_QC.out.receipt
+                    .join(HELA_QC.out.metrics)
+                    .join(HELA_QC.out.artifacts)
+                    .map { metadata, receipt, summary, txt, mqpar, log ->
+                        tuple(metadata, receipt, cleanupTargets(
+                            workflow.workDir, [[summary], [txt, mqpar, log]],
+                            "${params.outdir}/hela/${metadata.run_id}".toString()))
+                    },
+                cleaner
+            )
+        }
     }
 
     unprocessed_files

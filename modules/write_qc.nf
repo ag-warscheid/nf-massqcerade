@@ -5,6 +5,8 @@ process WRITE_BSA_QC {
     container null
     cache false
     scratch false
+    // Symlink instead of the global 'copy': the inputs are read in place on the host.
+    stageInMode 'symlink'
     cpus 1
     memory '512 MB'
     publishDir { "${params.outdir}/bsa/${metadata.run_id}" }, mode: 'copy'
@@ -44,6 +46,8 @@ process WRITE_HELA_QC {
     container null
     cache false
     scratch false
+    // Symlink instead of the global 'copy': the inputs are read in place on the host.
+    stageInMode 'symlink'
     cpus 1
     memory '512 MB'
     publishDir { "${params.outdir}/hela/${metadata.run_id}" }, mode: 'copy'

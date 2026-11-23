@@ -113,6 +113,7 @@ The defaults in `nextflow.config` are:
 | `maxquant_container` | `registry.bc2-silicon.biozentrum.uni-wuerzburg.de/biochem2/maxquant_v2.7.5.0:18b731e` |
 | `hela_metrics_container` | `ghcr.io/astral-sh/uv:python3.12-bookworm` |
 | `outdir` | `${launchDir}/results` |
+| `cleanup_workdirs` | `true` |
 
 The default `raw_glob` matches every lowercase `.raw` file directly inside, or
 recursively below, `/mnt/rawdata/QEplus/QC`. Edit it in `nextflow.config` or
@@ -504,12 +505,14 @@ nothing needs to be installed with pip. For TLS, libpq honors `PGSSLMODE`,
 - Docker execution with `fixOwnership = true`. The Skyline Wine container runs
   with its default user, and Nextflow corrects output ownership afterwards.
 
-The BSA and write-back processes publish their outputs to `${params.outdir}`
-with `mode: 'copy'`; the outputs also remain in Nextflow's persistent work
-directory as usual.
+The BSA, HeLa and write-back processes publish their outputs to `${params.outdir}`
+with `mode: 'copy'`; the outputs also remain in Nextflow's work directory until
+they are cleaned up, as described in the next section.
 
 `WRITE_BSA_QC` and `WRITE_HELA_QC` opt out of scratch and containers, as
-described above. The other processes use the defaults: `SKYLINE_BSA` requests
+described above, and stage their inputs with `stageInMode 'symlink'` instead of
+the global `copy`: they run on the host and read the upstream results in place,
+so no second copy of the MaxQuant tables or Skyline output is made. The other processes use the defaults: `SKYLINE_BSA` requests
 2 CPUs and 8 GB, `SUMMARIZE_BSA` 1 CPU and 1 GB, and `EXTRACT_HELA_METRICS`
 1 CPU and 2 GB.
 
@@ -525,6 +528,52 @@ and accessible to the service user.
 `EXTRACT_HELA_METRICS` tasks, but the database read is always fresh and the
 writers always run again. Re-running a writer updates the existing result row.
 
+## Disk space and cleanup
+
+Every result exists twice: in the Nextflow work directory and, copied by
+`publishDir`, in `${params.outdir}`. The work-directory copy dominates (the
+MaxQuant `txt/` tables are several hundred MB per HeLa file), so a sample's task
+directories are deleted as soon as its results are safe.
+
+`CLEANUP_WORKDIRS` (`modules/cleanup.nf`, `bin/cleanup_workdirs.py`) runs per
+sample after its write-back task and deletes the task directories of the
+processes that produced its results: `SKYLINE_BSA` and `SUMMARIZE_BSA` for `bsa`,
+`MAXQUANT_HELA` and `EXTRACT_HELA_METRICS` for `hela`. The write-back task
+directories only hold symlinks and a receipt and are kept. A task directory is
+deleted only if all of these hold:
+
+- the write-back receipt (`qc_writeback.json`) shows `inserted` or `updated`, so
+  the database commit succeeded. Without a receipt the cleanup task does not run;
+- every output file of the task exists in `${params.outdir}/<qc_type>/<run_id>/`
+  with the same size. Publishing can lag behind the task, so the cleanup waits up
+  to two minutes for the files to appear;
+- the path is exactly `<workdir>/<2 hex>/<30 hex>` below the Nextflow work
+  directory and contains `.command.sh`. Anything else is refused.
+
+If a check fails, that task directory is kept and the cleanup task reports an
+error. `errorStrategy 'ignore'` means this does not fail the QC run. The cleanup
+runs on the Nextflow host with `container null` and needs `uv`, like the writers.
+
+Resume is unaffected for samples that did not finish. If a write-back fails, no
+receipt exists, so that sample keeps all its task directories and
+`nextflow run main.nf -resume` continues from the last successful step, for
+example by repeating only the write-back after a database outage. Samples that
+completed are already in the database and are skipped by the discovery filter,
+so they never need their deleted tasks. If you delete such a database row to
+reprocess a file, its tasks run again from the start.
+
+The default error strategy aborts the run at the first failed task. A sample
+that was written to the database but whose cleanup task had not run yet keeps its
+task directories, and because it is now in the database it is skipped in later
+runs, so nothing cleans it up automatically.
+
+Set `--cleanup_workdirs false` to keep every task directory, for example when
+debugging. Not covered: task directories of runs from before this mechanism
+existed, of tasks that failed, and of samples interrupted as described above.
+Remove old ones with
+`nextflow clean -f -before <run name>` (use `nextflow log` to list run names),
+which only deletes work directories and leaves `${params.outdir}` untouched.
+
 ## Tests
 
 Run the tests from the project directory:
@@ -533,5 +582,5 @@ Run the tests from the project directory:
 uv run python -m unittest discover -s tests
 ```
 
-The tests do not need a database. SQL write tests use a mocked connection and are
+The tests do not need a database or Nextflow. SQL write tests use a mocked connection and are
 skipped if psycopg is not available.
