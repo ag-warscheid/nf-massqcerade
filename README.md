@@ -12,8 +12,9 @@ On each invocation it:
    PostgreSQL table.
 4. For every unprocessed `bsa` file, runs Skyline, summarizes the BSA report and
    writes the results back to PostgreSQL.
-
-`hela` files are discovered but are not analyzed yet.
+5. For every unprocessed `hela` file, runs a MaxQuant protein database search
+   against the FASTA file given by `hela_fasta`, extracts QC metrics from the
+   MaxQuant tables and writes them back to PostgreSQL.
 
 ## Requirements
 
@@ -106,6 +107,11 @@ The defaults in `nextflow.config` are:
 | `bsa_report_name` | `BSA-QC` |
 | `skyline_container` | `proteowizard/pwiz-skyline-i-agree-to-the-vendor-licenses:latest` |
 | `bsa_summary_container` | `ghcr.io/astral-sh/uv:python3.12-bookworm` |
+| `run_hela` | `true` |
+| `hela_fasta` | `/home/pve/2026_04_sp_9606_human.fasta` |
+| `hela_mqpar` | `${projectDir}/assets/mqpar.xml` |
+| `maxquant_container` | `registry.bc2-silicon.biozentrum.uni-wuerzburg.de/biochem2/maxquant_v2.7.5.0:18b731e` |
+| `hela_metrics_container` | `ghcr.io/astral-sh/uv:python3.12-bookworm` |
 | `outdir` | `${launchDir}/results` |
 
 The default `raw_glob` matches every lowercase `.raw` file directly inside, or
@@ -179,7 +185,7 @@ The returned names are held in an in-memory set. Comparison is exact and
 case-sensitive. This is not a cached task, so `-resume` reads a fresh database
 snapshot. A connection or query failure fails the workflow rather than treating
 all local files as unprocessed. The read stage does not modify the database;
-results are written by `WRITE_QC`.
+results are written by `WRITE_BSA_QC` and `WRITE_HELA_QC`.
 
 ## BSA Skyline analysis
 
@@ -310,21 +316,109 @@ The summary intentionally contains no averages, medians, source path or
 peak-shape definition text. Database provenance is stored separately in
 `processing_software`.
 
+## HeLa MaxQuant search
+
+`MAXQUANT_HELA` (`modules/hela_qc.nf`) runs one MaxQuant search per unprocessed
+`hela` raw file in `maxquant_container`. The FASTA file is a required parameter:
+
+```bash
+nextflow run main.nf --hela_fasta /path/to/human.fasta
+```
+
+All search settings come from the template `hela_mqpar` (default
+`assets/mqpar.xml`), which must list exactly one raw file and one FASTA file.
+The FASTA identifier parse rule in the template must match the FASTA headers;
+the default `>.*\|(.*)\|` fits UniProt headers. For each task the template is
+copied and these values are set with `MaxQuantCmd --changeParameter`:
+
+- `filePaths`: the staged raw file,
+- `fastaFilePath`: the staged `hela_fasta`,
+- `numThreads`: the task CPUs (2).
+
+`MaxQuantCmd` accepts only one `--changeParameter` per call and writes
+`filePaths` as plain text, which MaxQuant reads as an empty list. The task
+therefore calls it once per parameter, restores the `<string>` element and
+checks the final values before starting the search. The image entrypoint is
+overridden (`--entrypoint ""`) so Nextflow can run its task wrapper.
+
+MaxQuant writes its `combined/` folder next to the staged raw file. A failed
+MaxQuant job leaves an `*.error.txt` file in `combined/proc` while `MaxQuantCmd`
+still exits with status 0, so the task fails and prints those errors when any
+are present. It also fails if `proteinGroups.txt` is missing or empty. The task
+requests 2 CPUs and 8 GB. Use `--run_hela false` to skip the search.
+
+The template must be compatible with MaxQuant 2.7.5. In particular,
+`msmsParamsArray` must contain an `ASTRAL` entry, otherwise MS/MS preparation
+fails with `The given key 'ASTRAL' was not present in the dictionary`.
+
+Outputs are published under `${params.outdir}/hela/<run_id>/`:
+
+```text
+results/hela/<run_id>/
+├── maxquant/
+│   ├── txt/            # MaxQuant tables (proteinGroups.txt, peptides.txt, evidence.txt, summary.txt, ...)
+│   ├── mqpar.xml       # the parameter file actually used
+│   └── maxquant.log    # MaxQuantCmd output
+├── hela_metrics.json   # extracted QC metrics
+└── qc_writeback.json   # write-back receipt
+```
+
+### HeLa metrics
+
+`EXTRACT_HELA_METRICS` runs `bin/maxquant_extract_metrics.py` (standard library
+only) with `uv run --no-project python` in `hela_metrics_container`. It requires
+`evidence.txt`, `proteinGroups.txt`, `msms.txt` and `msmsScans.txt` in the txt
+folder and computes the metrics from `evidence.txt`, after removing decoy
+(`Reverse`) hits. `hela_metrics.json` contains `rawfile` (including `.raw`),
+`qc_type` (`hela`), `status` and `results`.
+
+The status is `ok`, or `no_identifications` if `evidence.txt` has no non-decoy
+rows. `results` is a JSON object; values that cannot be computed (for example
+the SEM of fewer than two values) are null. Percentages are relative to the
+number of non-decoy evidence rows unless stated otherwise:
+
+| Key | Value |
+|---|---|
+| `contaminant_intensity_percent` | contaminant share of the summed intensity |
+| `log2_mean_intensity_sample`, `log2_sem_intensity_sample` | log2 of the mean and of the SEM of non-contaminant intensities |
+| `log2_mean_intensity_contaminant`, `log2_sem_intensity_contaminant` | the same for contaminants |
+| `modified_peptides_percent` | rows whose `Modifications` is not `Unmodified` |
+| `acetyl_protein_nterm_peptides_percent` | rows with `Acetyl (Protein N-term)`, alone or with other modifications |
+| `oxidation_m_peptides_percent` | rows with any `Oxidation (M)` |
+| `ids_over_relative_rt` | `[{relative_rt_percent, count}]`: identifications per relative-RT bin |
+| `mean_retention_length_over_relative_rt` | `[{relative_rt_percent, mean_retention_length_min}]`: mean retention length per relative-RT bin |
+| `msms_count_{1,2,3}_percent`, `msms_count_gt3_percent` | rows by `MS/MS count` |
+| `{uncalibrated,calibrated}_mass_error_ppm_{q25,median,q75}` | mass error quartiles (linear interpolation) |
+| `peptide_count`, `protein_group_count` | distinct `Peptide ID` and `Protein group IDs` values |
+| `charge_{1,2,3,4}_percent`, `charge_gt4_percent` | rows by precursor charge |
+| `max_retention_time_min` | maximum retention time |
+
+Both RT profiles use the same bins: `relative_rt_percent` is the retention time
+as a percentage of the maximum retention time, rounded to the nearest integer
+(0 to 100). Bins without identifications are omitted.
+
+These follow the metrics of the original automq extraction script, ported from
+pandas to the standard library, with two deliberate changes: both RT profiles
+share the rounded bins (the original truncated the retention-length bins), and
+acetylated peptides are counted regardless of further modifications (the
+original counted only peptides whose sole modification was acetylation).
+
 ## Writing results to PostgreSQL
 
-After `SUMMARIZE_BSA` succeeds, `WRITE_QC` (`modules/write_qc.nf`,
-`bin/write_qc.py`) writes one row per raw file to the configured table
+After `SUMMARIZE_BSA` or `EXTRACT_HELA_METRICS` succeeds, `WRITE_BSA_QC` or
+`WRITE_HELA_QC` (`modules/write_qc.nf`, `bin/write_qc.py`) writes one row per raw
+file to the configured table
 (`PGSCHEMA.PGTABLE`). The table must have these columns:
 
 | Column | Value |
 |---|---|
 | `PGRAWFILE_COLUMN` (for example `rawfile`) | raw name without `.raw` |
-| `qc_type` | `bsa` |
+| `qc_type` | `bsa` or `hela` |
 | `processing_software` | JSON provenance object, described below |
-| `status` | `ok`, `missing_peptides` or `no_detected_peptides` |
-| `results` | JSON array from `bsa_metrics.json` (one object per precursor) |
+| `status` | BSA: `ok`, `missing_peptides` or `no_detected_peptides`; HeLa: `ok` or `no_identifications` |
+| `results` | BSA: JSON array from `bsa_metrics.json` (one object per precursor); HeLa: JSON object from `hela_metrics.json` |
 
-`processing_software` has this shape:
+For BSA, `processing_software` has this shape:
 
 ```json
 {
@@ -341,6 +435,26 @@ After `SUMMARIZE_BSA` succeeds, `WRITE_QC` (`modules/write_qc.nf`,
     "script": "summarize_bsa.py",
     "sha256": "<SHA-256 of bin/summarize_bsa.py>",
     "container": "<bsa_summary_container>"
+  }
+}
+```
+
+For HeLa:
+
+```json
+{
+  "maxquant": {
+    "container": "<maxquant_container>",
+    "mqpar_template": "<file name of hela_mqpar>",
+    "fasta": "<file name of hela_fasta>",
+    "version": "<MaxQuant Version from txt/parameters.txt>",
+    "mqpar_template_sha256": "<SHA-256 of the mqpar.xml template>",
+    "fasta_sha256": "<SHA-256 of the FASTA file>"
+  },
+  "summary": {
+    "script": "maxquant_extract_metrics.py",
+    "sha256": "<SHA-256 of bin/maxquant_extract_metrics.py>",
+    "container": "<hela_metrics_container>"
   }
 }
 ```
@@ -369,7 +483,7 @@ published next to the other results:
 if only the receipt cannot be written, the row is already committed but the task
 fails; rerunning refreshes the receipt.
 
-`WRITE_QC` runs on the Nextflow host with `container null`, `scratch false` and
+Both writers run on the Nextflow host with `container null`, `scratch false` and
 `cache false`, so it inherits the `PG*` variables without embedding credentials
 in task scripts or container configuration. The host needs
 [uv](https://docs.astral.sh/uv/) on `PATH`. The task invokes `bin/write_qc.py`
@@ -394,9 +508,10 @@ The BSA and write-back processes publish their outputs to `${params.outdir}`
 with `mode: 'copy'`; the outputs also remain in Nextflow's persistent work
 directory as usual.
 
-`WRITE_QC` opts out of scratch and containers, as described above. The other
-processes use the defaults: `SKYLINE_BSA` requests 2 CPUs and 8 GB, and
-`SUMMARIZE_BSA` requests 1 CPU and 1 GB.
+`WRITE_BSA_QC` and `WRITE_HELA_QC` opt out of scratch and containers, as
+described above. The other processes use the defaults: `SKYLINE_BSA` requests
+2 CPUs and 8 GB, `SUMMARIZE_BSA` 1 CPU and 1 GB, and `EXTRACT_HELA_METRICS`
+1 CPU and 2 GB.
 
 For systemd, run Nextflow in the foreground with this project as the working
 directory. The service user needs read/traversal access to `/mnt/rawdata` and
@@ -406,9 +521,9 @@ does not change them. A `Type=oneshot` service, optionally triggered by a system
 timer, fits the current run-once-and-exit behavior. Docker must also be installed
 and accessible to the service user.
 
-`-resume` reuses successful `SKYLINE_BSA` and `SUMMARIZE_BSA` tasks, but the
-database read is always fresh and `WRITE_QC` always runs again. Re-running the
-writer updates the existing result row.
+`-resume` reuses successful `SKYLINE_BSA`, `SUMMARIZE_BSA`, `MAXQUANT_HELA` and
+`EXTRACT_HELA_METRICS` tasks, but the database read is always fresh and the
+writers always run again. Re-running a writer updates the existing result row.
 
 ## Tests
 

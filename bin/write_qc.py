@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write a completed BSA summary to PostgreSQL (requires psycopg 3; run via uv)."""
+"""Write a completed BSA or HeLa QC summary to PostgreSQL (requires psycopg 3; run via uv)."""
 import argparse
 import hashlib
 import json
@@ -13,6 +13,9 @@ import xml.etree.ElementTree as ET
 REQUIRED_ENV = ('PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD',
                 'PGSCHEMA', 'PGTABLE', 'PGRAWFILE_COLUMN')
 BSA_STATUSES = ('ok', 'missing_peptides', 'no_detected_peptides')
+HELA_STATUSES = ('ok', 'no_identifications')
+# Recognized completion statuses and the JSON type of `results` per QC type.
+QC_TYPES = {'bsa': (BSA_STATUSES, list), 'hela': (HELA_STATUSES, dict)}
 
 
 def database_settings(environ):
@@ -38,10 +41,14 @@ def load_summary(path, rawfile):
         raise ValueError('Summary must be a JSON object')
     if not rawfile or summary.get('rawfile') != rawfile + '.raw':
         raise ValueError('Summary filename does not match the extensionless database rawfile')
-    if summary.get('qc_type') != 'bsa' or summary.get('status') not in BSA_STATUSES:
-        raise ValueError('Summary must contain a BSA QC type and a recognized completion status')
-    if not isinstance(summary.get('results'), list):
-        raise ValueError('BSA results must be a JSON array')
+    if summary.get('qc_type') not in QC_TYPES:
+        raise ValueError(f"Summary QC type must be one of: {', '.join(QC_TYPES)}")
+    statuses, results_type = QC_TYPES[summary['qc_type']]
+    if summary.get('status') not in statuses:
+        raise ValueError('Summary must contain a recognized completion status for its QC type')
+    if not isinstance(summary.get('results'), results_type):
+        raise ValueError(f"{summary['qc_type']} results must be a JSON "
+                         f"{'array' if results_type is list else 'object'}")
     # Reject non-standard NaN/Infinity values accepted by Python's JSON decoder.
     json.dumps(summary, allow_nan=False)
     return summary
@@ -61,6 +68,59 @@ def skyline_provenance(document_path, report_template_path, result_document_path
         'document_sha256': hashlib.sha256(Path(document_path).read_bytes()).hexdigest(),
         'report_template_sha256': hashlib.sha256(Path(report_template_path).read_bytes()).hexdigest(),
     }
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def maxquant_provenance(mqpar_template_path, fasta_path, parameters_path):
+    """Return the runtime MaxQuant version and hashes of the search resources."""
+    version = None
+    with open(parameters_path, encoding='utf-8-sig') as handle:
+        for line in handle:
+            name, _, value = line.rstrip('\r\n').partition('\t')
+            if name == 'Version':
+                version = value.strip()
+                break
+    if not version:
+        raise ValueError('MaxQuant parameters.txt must declare Version')
+    return {
+        'version': version,
+        'mqpar_template_sha256': sha256_file(mqpar_template_path),
+        'fasta_sha256': sha256_file(fasta_path),
+    }
+
+
+def build_software(qc_type, software, args):
+    """Complete the Nextflow-supplied provenance with runtime versions and hashes."""
+    if not isinstance(software, dict):
+        raise ValueError('Processing software must be a JSON object')
+    if qc_type == 'bsa':
+        if not isinstance(software.get('skyline'), dict):
+            raise ValueError('Processing software must contain a Skyline JSON object')
+        resources = (args.skyline_document, args.skyline_report_template, args.skyline_result_document)
+        if not all(resources):
+            raise ValueError('BSA write-back requires the --skyline-* arguments')
+        software['skyline'].update(skyline_provenance(*resources))
+    else:
+        if not isinstance(software.get('maxquant'), dict):
+            raise ValueError('Processing software must contain a MaxQuant JSON object')
+        resources = (args.mqpar_template, args.fasta, args.maxquant_parameters)
+        if not all(resources):
+            raise ValueError('HeLa write-back requires --mqpar-template, --fasta and --maxquant-parameters')
+        software['maxquant'].update(maxquant_provenance(*resources))
+    software['summary'] = {
+        'script': Path(args.summarizer).name,
+        'sha256': hashlib.sha256(Path(args.summarizer).read_bytes()).hexdigest(),
+        'container': software.pop('summary_container'),
+    }
+    json.dumps(software, allow_nan=False)
+    return software
 
 
 def write_summary(connection, identifiers, rawfile, summary, software):
@@ -99,31 +159,21 @@ def main():
     parser.add_argument('--rawfile', required=True, help='Extensionless database raw name')
     parser.add_argument('--processing-software', required=True, help='Software provenance as JSON')
     parser.add_argument('--summarizer', required=True, help='Summarizer source for SHA-256 provenance')
-    parser.add_argument('--skyline-document', required=True,
-                        help='Input .sky document for SHA-256 provenance')
-    parser.add_argument('--skyline-report-template', required=True,
-                        help='Input .skyr report template for SHA-256 provenance')
-    parser.add_argument('--skyline-result-document', required=True,
-                        help='Generated .sky document containing the runtime Skyline version')
+    parser.add_argument('--skyline-document', help='BSA: input .sky document for SHA-256 provenance')
+    parser.add_argument('--skyline-report-template',
+                        help='BSA: input .skyr report template for SHA-256 provenance')
+    parser.add_argument('--skyline-result-document',
+                        help='BSA: generated .sky document containing the runtime Skyline version')
+    parser.add_argument('--mqpar-template', help='HeLa: input mqpar.xml template for SHA-256 provenance')
+    parser.add_argument('--fasta', help='HeLa: search FASTA file for SHA-256 provenance')
+    parser.add_argument('--maxquant-parameters',
+                        help='HeLa: MaxQuant txt/parameters.txt containing the runtime MaxQuant version')
     parser.add_argument('--receipt', required=True)
     args = parser.parse_args()
     try:
         settings, identifiers = database_settings(os.environ)
         summary = load_summary(args.summary, args.rawfile)
-        software = json.loads(args.processing_software)
-        if not isinstance(software, dict):
-            raise ValueError('Processing software must be a JSON object')
-        if not isinstance(software.get('skyline'), dict):
-            raise ValueError('Processing software must contain a Skyline JSON object')
-        software['skyline'].update(skyline_provenance(
-            args.skyline_document, args.skyline_report_template, args.skyline_result_document,
-        ))
-        software['summary'] = {
-            'script': 'summarize_bsa.py',
-            'sha256': hashlib.sha256(Path(args.summarizer).read_bytes()).hexdigest(),
-            'container': software.pop('summary_container'),
-        }
-        json.dumps(software, allow_nan=False)
+        software = build_software(summary['qc_type'], json.loads(args.processing_software), args)
         import psycopg
         with psycopg.connect(**settings) as connection:
             action = write_summary(connection, identifiers, args.rawfile, summary, software)

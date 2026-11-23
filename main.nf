@@ -2,7 +2,9 @@
 
 include { sqlQuery } from 'plugin/nf-sqldb'
 include { BSA_QC } from './modules/bsa_qc'
-include { WRITE_QC } from './modules/write_qc'
+include { WRITE_BSA_QC } from './modules/write_qc'
+include { WRITE_HELA_QC } from './modules/write_qc'
+include { HELA_QC } from './modules/hela_qc'
 
 // Fail without logging credentials if the environment file was not loaded.
 def validateDatabaseEnv() {
@@ -35,19 +37,29 @@ def validateAllowedQcTypes() {
     }
 }
 
-// Params files and the command line may supply run_bsa as a string.
-def bsaEnabled() {
-    def value = params.run_bsa.toString().toLowerCase()
+// Params files and the command line may supply booleans as strings.
+def flagEnabled(name) {
+    def value = params[name].toString().toLowerCase()
     if (!(value in ['true', 'false'])) {
-        error 'run_bsa must be true or false.'
+        error "${name} must be true or false."
     }
     return value == 'true'
+}
+
+def failOnDuplicateNames(records, label) {
+    def duplicates = records.groupBy { metadata -> metadata.path.baseName }
+        .findAll { _name, files -> files.size() > 1 }.keySet()
+    if (duplicates) {
+        error "Duplicate ${label} raw names would overwrite results: ${duplicates.join(', ')}. Narrow raw_glob or run separately with different outdir values."
+    }
+    return records
 }
 
 workflow {
     def identifiers = validateDatabaseEnv()
     validateAllowedQcTypes()
-    def runBsa = bsaEnabled()
+    def runBsa = flagEnabled('run_bsa')
+    def runHela = flagEnabled('run_hela')
 
     raw_files = channel
         .fromPath(params.raw_glob, type: 'file', checkIfExists: false)
@@ -72,14 +84,7 @@ workflow {
         bsa_inputs = unprocessed_files
             .filter { metadata -> metadata.qc_type == 'bsa' }
             .toList()
-            .flatMap { records ->
-                def duplicates = records.groupBy { metadata -> metadata.path.baseName }
-                    .findAll { _name, files -> files.size() > 1 }.keySet()
-                if (duplicates) {
-                    error "Duplicate BSA raw names would overwrite results: ${duplicates.join(', ')}. Narrow raw_glob or run separately with different outdir values."
-                }
-                records
-            }
+            .flatMap { records -> failOnDuplicateNames(records, 'BSA') }
             .map { metadata ->
                 def template_dir = file(params.bsa_template_dir, checkIfExists: true)
                 [params.bsa_document, params.bsa_report_template].each { name ->
@@ -97,12 +102,35 @@ workflow {
 
         BSA_QC(bsa_inputs)
 
-        WRITE_QC(
+        WRITE_BSA_QC(
             BSA_QC.out.metrics.join(BSA_QC.out.skyline),
             file("${projectDir}/bin/write_qc.py", checkIfExists: true),
             file("${projectDir}/bin/summarize_bsa.py", checkIfExists: true),
             file("${params.bsa_template_dir}/${params.bsa_document}", checkIfExists: true),
             file("${params.bsa_template_dir}/${params.bsa_report_template}", checkIfExists: true)
+        )
+    }
+
+    if (runHela) {
+        hela_inputs = unprocessed_files
+            .filter { metadata -> metadata.qc_type == 'hela' }
+            .toList()
+            .flatMap { records -> failOnDuplicateNames(records, 'HeLa') }
+            .map { metadata ->
+                if (!params.hela_fasta) {
+                    error 'hela_fasta must be set to the protein FASTA file used by the MaxQuant search.'
+                }
+                def fasta = file(params.hela_fasta, checkIfExists: true)
+                def mqpar = file(params.hela_mqpar, checkIfExists: true)
+                tuple(metadata + [run_id: metadata.path.baseName], metadata.path, fasta, mqpar)
+            }
+
+        HELA_QC(hela_inputs)
+
+        WRITE_HELA_QC(
+            HELA_QC.out.metrics.join(hela_inputs.map { metadata, _raw, fasta, mqpar -> tuple(metadata, fasta, mqpar) }),
+            file("${projectDir}/bin/write_qc.py", checkIfExists: true),
+            file("${projectDir}/bin/maxquant_extract_metrics.py", checkIfExists: true)
         )
     }
 

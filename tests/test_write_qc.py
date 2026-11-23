@@ -13,6 +13,7 @@ spec.loader.exec_module(module)
 ENV = dict(PGHOST='localhost', PGPORT='5432', PGDATABASE='qc', PGUSER='qc',
            PGPASSWORD='secret', PGSCHEMA='mslab', PGTABLE='qc', PGRAWFILE_COLUMN='rawfile')
 SUMMARY = dict(rawfile='run.raw', qc_type='bsa', status='ok', results=[{'peptide': 'AAA'}])
+HELA_SUMMARY = dict(rawfile='run.raw', qc_type='hela', status='ok', results={'peptide_count': 10})
 try:
     import psycopg
 except ImportError:
@@ -74,9 +75,36 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'software_version'):
                 module.skyline_provenance(document, report_template, result_document)
 
+    def test_maxquant_provenance_includes_runtime_version_and_input_hashes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            mqpar = Path(directory) / 'mqpar.xml'
+            fasta = Path(directory) / 'human.fasta'
+            parameters = Path(directory) / 'parameters.txt'
+            mqpar.write_bytes(b'<MaxQuantParams/>')
+            fasta.write_bytes(b'>sp|P1|A\nMAAA\n')
+            parameters.write_text('Parameter\tValue\nVersion\t2.7.5.0\n', encoding='utf-8')
+
+            provenance = module.maxquant_provenance(mqpar, fasta, parameters)
+
+            self.assertEqual(provenance, {
+                'version': '2.7.5.0',
+                'mqpar_template_sha256': hashlib.sha256(b'<MaxQuantParams/>').hexdigest(),
+                'fasta_sha256': hashlib.sha256(b'>sp|P1|A\nMAAA\n').hexdigest(),
+            })
+
+    def test_maxquant_provenance_requires_runtime_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parameters = Path(directory) / 'parameters.txt'
+            parameters.write_text('Parameter\tValue\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Version'):
+                module.maxquant_provenance(parameters, parameters, parameters)
+
     def test_all_completed_statuses_are_persistable(self):
         for status in module.BSA_STATUSES:
             summary = {**SUMMARY, 'status': status}
+            self.assertEqual(self.load(summary), summary)
+        for status in module.HELA_STATUSES:
+            summary = {**HELA_SUMMARY, 'status': status}
             self.assertEqual(self.load(summary), summary)
 
     def test_filename_normalization_preserves_dots_and_quotes(self):
@@ -85,8 +113,10 @@ class ValidationTests(unittest.TestCase):
 
     def test_invalid_summary(self):
         for summary in ([], {**SUMMARY, 'rawfile': 'other.raw'},
-                        {**SUMMARY, 'qc_type': 'hela'}, {**SUMMARY, 'status': 'running'},
-                        {**SUMMARY, 'results': {}}, {**SUMMARY, 'results': [float('nan')]}):
+                        {**SUMMARY, 'qc_type': 'hela'}, {**SUMMARY, 'qc_type': 'other'},
+                        {**SUMMARY, 'status': 'running'}, {**SUMMARY, 'results': {}},
+                        {**SUMMARY, 'results': [float('nan')]}, {**HELA_SUMMARY, 'results': []},
+                        {**HELA_SUMMARY, 'status': 'missing_peptides'}):
             with self.subTest(summary=summary), self.assertRaises(ValueError):
                 self.load(summary)
 
