@@ -502,8 +502,11 @@ nothing needs to be installed with pip. For TLS, libpq honors `PGSSLMODE`,
 - `stageInMode = 'copy'`, so inputs are copied into scratch and source files are
   left untouched. Allow sufficient scratch capacity for concurrently staged
   files.
-- Docker execution with `fixOwnership = true`. The Skyline Wine container runs
-  with its default user, and Nextflow corrects output ownership afterwards.
+- Docker execution with `fixOwnership = true`. Containers run as the service
+  user by default, so the files they create in scratch belong to the user that
+  deletes the scratch directory. The Skyline Wine container requires its
+  root-owned Wine prefix, so `SKYLINE_BSA` runs as root, opts out of scratch and
+  relies on `fixOwnership` to reclaim its work files after the task.
 
 The BSA, HeLa and write-back processes publish their outputs to `${params.outdir}`
 with `mode: 'copy'`; the outputs also remain in Nextflow's work directory until
@@ -512,9 +515,10 @@ they are cleaned up, as described in the next section.
 `WRITE_BSA_QC` and `WRITE_HELA_QC` opt out of scratch and containers, as
 described above, and stage their inputs with `stageInMode 'symlink'` instead of
 the global `copy`: they run on the host and read the upstream results in place,
-so no second copy of the MaxQuant tables or Skyline output is made. The other processes use the defaults: `SKYLINE_BSA` requests
-2 CPUs and 8 GB, `SUMMARIZE_BSA` 1 CPU and 1 GB, and `EXTRACT_HELA_METRICS`
-1 CPU and 2 GB.
+so no second copy of the MaxQuant tables or Skyline output is made.
+`SKYLINE_BSA` also opts out of scratch because it runs as root. The other
+processes use the defaults: `SKYLINE_BSA` requests 2 CPUs and 8 GB,
+`SUMMARIZE_BSA` 1 CPU and 1 GB, and `EXTRACT_HELA_METRICS` 1 CPU and 2 GB.
 
 For systemd, run Nextflow in the foreground with this project as the working
 directory. The service user needs read/traversal access to `/mnt/rawdata` and

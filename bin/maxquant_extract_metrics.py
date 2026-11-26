@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extract HeLa QC metrics from a MaxQuant txt folder using the standard library.
 
-Ported from the automq metrics extraction by Julian Bender <[EMAIL]>.
+Ported from the automq metrics extraction by Julian Bender <julian.bender@uni-wuerzburg.de>.
 """
 import argparse
 import csv
@@ -10,7 +10,7 @@ import math
 from pathlib import Path
 import statistics
 
-REQUIRED_FILES = ('evidence.txt', 'proteinGroups.txt', 'msms.txt', 'msmsScans.txt')
+REQUIRED_FILES = ('evidence.txt', 'proteinGroups.txt')
 REQUIRED = ('Reverse', 'Potential contaminant', 'Intensity', 'Charge', 'Modifications',
             'Retention time', 'Retention length', 'MS/MS count', 'Uncalibrated mass error [ppm]',
             'Mass error [ppm]', 'Peptide ID', 'Protein group IDs')

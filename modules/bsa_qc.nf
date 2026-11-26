@@ -1,6 +1,11 @@
 process SKYLINE_BSA {
     tag "${metadata.basename}"
     container params.skyline_container
+    // Wine requires the image's root-owned prefix, so this task cannot run as the
+    // service user. Write directly into the work directory (no scratch) where
+    // docker.fixOwnership hands the root-owned files back after the task.
+    containerOptions '--user root'
+    scratch false
     cpus 2
     memory '8 GB'
     publishDir { "${params.outdir}/bsa/${metadata.run_id}" }, mode: 'copy'
@@ -37,6 +42,9 @@ process SKYLINE_BSA {
 process SUMMARIZE_BSA {
     tag "${metadata.basename}"
     container params.bsa_summary_container
+    // HOME is '/' in the uv image, so uv cannot create its cache when the task
+    // runs as the service user. Point it at a writable location.
+    containerOptions '--user $(id -u):$(id -g) --env UV_CACHE_DIR=/tmp/uv-cache'
     cpus 1
     memory '1 GB'
     publishDir { "${params.outdir}/bsa/${metadata.run_id}" }, mode: 'copy'

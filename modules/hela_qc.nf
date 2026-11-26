@@ -3,7 +3,9 @@ process MAXQUANT_HELA {
     container params.maxquant_container
     // The image entrypoint prepends dotnet and a relative MaxQuantCmd.dll path,
     // which breaks Nextflow's task wrapper; MaxQuantCmd is invoked explicitly.
-    containerOptions '--entrypoint ""'
+    // Keep the global --user option: this process overrides containerOptions, and
+    // root-owned scratch files cannot be removed by the Nextflow user afterwards.
+    containerOptions '--entrypoint "" --user $(id -u):$(id -g)'
     cpus 2
     memory '8 GB'
     publishDir { "${params.outdir}/hela/${metadata.run_id}" }, mode: 'copy'
@@ -56,6 +58,9 @@ process MAXQUANT_HELA {
 process EXTRACT_HELA_METRICS {
     tag "${metadata.basename}"
     container params.hela_metrics_container
+    // HOME is '/' in the uv image, so uv cannot create its cache when the task
+    // runs as the service user. Point it at a writable location.
+    containerOptions '--user $(id -u):$(id -g) --env UV_CACHE_DIR=/tmp/uv-cache'
     cpus 1
     memory '2 GB'
     publishDir { "${params.outdir}/hela/${metadata.run_id}" }, mode: 'copy'
